@@ -24,7 +24,7 @@ All settings come from the environment; `.env.example` is the template.
 | `PLAUD_AUTH` | maybe | — | `Authorization` header, if Plaud sends one (**secret**) |
 | `PLAUD_COOKIE` | maybe | — | `Cookie` header, if Plaud authenticates by cookie (**secret**) |
 | `PLAUD_EXTRA_HEADERS` | no | — | JSON of extra headers, if your account needs them |
-| `PLAUD_ALLOWED_HOSTS` | no | Plaud web/api/resource + both S3 buckets | SSRF guard for every outbound call |
+| `PLAUD_ALLOWED_HOSTS` | no | Plaud web/api/resource + the S3 buckets (incl. the 4.0 audio host) | SSRF guard for every outbound call |
 | `PLAUD_DATA_DIR` | no | `./data` | Where backups, ledger, and reports are written (gitignored) |
 | `PLAUD_REQUEST_TIMEOUT_MS` | no | `30000` | Per-request timeout |
 | `PLAUD_REDACT_SAMPLES` | no | `true` | Strip string values out of report samples |

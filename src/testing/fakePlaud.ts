@@ -20,6 +20,7 @@ export interface FakeRecording {
   visibleFromRun?: number;
   audioFailures?: number;
   textError?: boolean;
+  is_team_file?: boolean;
   artifacts?: Partial<Record<"transcript" | "polish" | "outline" | "highlights" | "note", FakeArtifact | null>>;
 }
 export interface FakeFixture {

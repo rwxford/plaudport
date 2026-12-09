@@ -164,7 +164,7 @@ server.registerTool(
       .filter((r) => (!date_from || day(r.start_at) >= date_from) && (!date_to || day(r.start_at) <= date_to))
       .sort((a, b) => (a.start_at < b.start_at ? 1 : -1));
     const slice = items.slice((page - 1) * page_size, page * page_size);
-    const data = slice.map(({ id, name, start_at, created_at, duration }) => ({ id, name, start_at, created_at, duration, serial_number: null }));
+    const data = slice.map(({ id, name, start_at, created_at, duration, is_team_file }) => ({ id, name, start_at, created_at, duration, serial_number: null, is_team_file: !!is_team_file }));
     return text(wrap(JSON.stringify({ data, total: items.length }, null, 2)));
   },
 );

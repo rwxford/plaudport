@@ -31,7 +31,9 @@ const SettingsSchema = z.object({
     .default(
       "web.plaud.ai,api.plaud.ai,resource.plaud.ai," +
         // share audio is served from one bucket host and uploaded to another
-        "plaud-bucket.s3.us-west-2.amazonaws.com,plaud-bucket.s3-accelerate.amazonaws.com",
+        "plaud-bucket.s3.us-west-2.amazonaws.com,plaud-bucket.s3-accelerate.amazonaws.com," +
+        // presigned audio from the MCP's get_file on Plaud 4.0 (observed live 2026-12-09)
+        "prod-plaud-content-storage.s3-accelerate.amazonaws.com",
     ),
   PLAUD_SHARE_API_BASE: z.string().url().optional().default("https://api.plaud.ai"),
   PLAUD_DATA_DIR: z.string().optional().default("./data"),

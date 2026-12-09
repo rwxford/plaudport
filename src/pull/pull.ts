@@ -57,6 +57,7 @@ export const EXIT = { ok: 0, defects: 2, busy: 3, auth: 4, error: 1 } as const;
 const PAGE_SIZE = 100;
 const EPOCH = "1970-01-01";
 const LAST_SEEN_REFRESH_MS = 3_600_000;
+const CONFIG_ERRORS = new Set(["host_not_allowed", "insecure_url"]);
 
 export interface PullOptions {
   since?: string;
@@ -84,8 +85,11 @@ export interface DryRunCensus {
   distinct: number;
   duplicates: number;
   byYear: Record<string, number>;
+  byMonth: Record<string, number>;
   /** Listing field name → how many distinct items carry it. */
   fields: Record<string, number>;
+  /** Boolean listing fields → how many items are true / false. */
+  flags: Record<string, { true: number; false: number }>;
 }
 
 export interface PullReport {
@@ -208,7 +212,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     // the owner compare the listing with the Plaud app (G1/G1a) and spot shape
     // changes such as Plaud 4.0's.
     const seen = new Set<string>();
-    const census: DryRunCensus = { distinct: 0, duplicates: 0, byYear: {}, fields: {} };
+    const census: DryRunCensus = { distinct: 0, duplicates: 0, byYear: {}, byMonth: {}, fields: {}, flags: {} };
     try {
       for (let page = 1; ; page++) {
         const items = await source.list(window, { page, pageSize: PAGE_SIZE });
@@ -223,8 +227,17 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
           if (!known.has(it.id)) report.newIds++;
           const y = it.startAt.slice(0, 4);
           census.byYear[y] = (census.byYear[y] ?? 0) + 1;
+          const mo = it.startAt.slice(0, 7);
+          census.byMonth[mo] = (census.byMonth[mo] ?? 0) + 1;
           if (it.raw && typeof it.raw === "object") {
-            for (const k of Object.keys(it.raw as object)) census.fields[k] = (census.fields[k] ?? 0) + 1;
+            for (const [k, v] of Object.entries(it.raw as Record<string, unknown>)) {
+              census.fields[k] = (census.fields[k] ?? 0) + 1;
+              // Booleans are flags, not content (e.g. Plaud 4.0's is_team_file).
+              if (typeof v === "boolean") {
+                const f = (census.flags[k] ??= { true: 0, false: 0 });
+                f[String(v) as "true" | "false"]++;
+              }
+            }
           }
         }
         if (items.length < PAGE_SIZE) break;
@@ -244,7 +257,9 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
       const c = report.census;
       log(`  distinct recordings: ${c.distinct} · duplicates across pages: ${c.duplicates}`);
       log(`  by year (start_at, UTC): ${Object.entries(c.byYear).sort().map(([y, n]) => `${y} ${n}`).join(", ") || "—"}`);
+      log(`  by month: ${Object.entries(c.byMonth).sort().map(([m, n]) => `${m} ${n}`).join(", ") || "—"}`);
       log(`  listing fields: ${Object.entries(c.fields).sort().map(([k, n]) => (n === c.distinct ? k : `${k} (${n})`)).join(", ") || "—"}`);
+      for (const [k, f] of Object.entries(c.flags).sort()) log(`  ${k}: true ${f.true} · false ${f.false}`);
     }
     return { exitCode: report.outcome === "auth" ? EXIT.auth : report.outcome === "error" ? EXIT.error : EXIT.ok, report };
   }
@@ -336,7 +351,11 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
         report.audio.ok++;
       } else {
         bump(res.errorClass);
-        m = { ...m, states: { ...m.states, audio: nextAudio(m.states.audio, { kind: "download_failed", errorClass: res.errorClass }, now(), rand()) } };
+        let audio = nextAudio(m.states.audio, { kind: "download_failed", errorClass: res.errorClass }, now(), rand());
+        // A refused host or non-HTTPS URL is configuration, not a flaky
+        // network: once the owner fixes it, the very next run should retry.
+        if (CONFIG_ERRORS.has(res.errorClass)) audio = { ...audio, nextRetryAt: null };
+        m = { ...m, states: { ...m.states, audio } };
         commitManifest(dir, m);
         report.audio.failed++;
       }

@@ -1,6 +1,6 @@
 # PRD — Plaud as Capture Device, Everything Else Local ("PlaudPort v2")
 
-**Status:** v10, approved · P0 **implemented; live-account gate pending** (`P0-GATE.md`) · **Owner:** Ross Weatherford (rwxford) ·
+**Status:** v11, approved · P0 **implemented; live-account gate pending** (`P0-GATE.md`) · **Owner:** Ross Weatherford (rwxford) ·
 **Priority:** primary. Supersedes `PRD-SHARE-IMPORT.md` as the main line of work;
 share import and the upload path (`UPLOAD-API.md`) become sub-features of this one.
 
@@ -24,6 +24,7 @@ share import and the upload path (`UPLOAD-API.md`) become sub-features of this o
 | v8 | 2026-11-09 | FR14b writer lock → **renewed lease with fencing** (no takeover on age alone; an epoch fence aborts a reclaimed writer's writes) and adds **newly-created parent-dir `fsync`** to the ordering; FR14c adds **manifest-as-authority + idempotent discovery** (crash between manifest commit and ledger update is recovered by an ordinary `pull`) | P0-PLAN v2 review — Codex request-changes (R2-1…R2-4 + G7/T11 cleanup); see `P0-PLAN.md` §0 |
 | v9 | 2026-11-09 | FR14b lock → **OS-held exclusive lock** (held across suspension, released on exit) replacing the user-space lease+fence, which had a check-then-write TOCTOU; and names a dir with **no committed manifest** an *interrupted initialization* (recovered under the lock), distinct from a corrupt committed manifest | P0-PLAN v3 review — Codex request-changes (R3-1 fencing TOCTOU, R3-2 interrupted init); see `P0-PLAN.md` §0 |
 | v10 | 2026-11-10 | P0 implementation findings: §4 records the pinned `@plaud-ai/mcp` 0.3.14 facts (sign-in is the package's `login` tool — there is no `login` CLI subcommand; date filters use the MCP process's local timezone; recording data arrives wrapped in a random-named untrusted tag; the package reads `PLAUD_API_BASE` from its environment, so PlaudPort spawns it with a minimal env); FR1b: an explicitly **empty** highlights block resolves `absent` at once; FR1d wording matches the behaviour (defect logged, then archived); FR14 directory is `<id>/` (no title slug); O1 status updated | P0 implementation; see `P0-PLAN.md` §12 |
+| v11 | 2026-12-09 | §4 records Plaud 4.0 facts from the first live runs: presigned audio is served from `prod-plaud-content-storage.s3-accelerate.amazonaws.com` (default allowlist updated); `@plaud-ai/mcp` 0.3.15–0.3.18 add a V2 recording service and call P0's tools legacy; listing items gain `is_team_file` and `contributed_at` | P0 live gate (owner); see `P0-GATE.md` |
 
 **Review process.** Each revision is reviewed by a model other than the one
 drafting it (Codex), working from the committed document rather than the
@@ -136,6 +137,17 @@ Phase 2, still blocked on a credential).
   `PLAUD_*` variables from its environment — names PlaudPort's own `.env`
   also uses — so the adapter spawns it with a minimal environment. It sends
   telemetry unless `PLAUD_TELEMETRY_DISABLED` is set; PlaudPort always sets it.
+- **Plaud 4.0** (observed 2026-12-09). `get_file`'s presigned audio is served
+  from `prod-plaud-content-storage.s3-accelerate.amazonaws.com`. `list_files`
+  items carry two new fields, `is_team_file` and `contributed_at`.
+  `@plaud-ai/mcp` 0.3.15–0.3.18 add a V2 recording service (`list_recordings`
+  with cursors, `get_recording`, `read_content`, folders, a `get_changes` feed,
+  Team Files, write tools) and call `list_files`/`get_file`/`get_transcript`/
+  `get_note` **legacy**: still served on the old authorization, possibly
+  refused on a 4.0-upgraded login. The pinned 0.3.14 legacy route listed the
+  library and read Plaud text on 2026-12-09. **Open:** the listing (1,100)
+  exceeds the app's "Recordings" folder (1,001), and every listed recording
+  is dated 2026.
 - **Web-API bearer expires in ~1 day**; the Chrome extension refreshes it only
   while Chrome visits Plaud. Unchanged from `UPLOAD-API.md`.
 - **No transcript write-back to Plaud.** Still no endpoint. v2 no longer needs one.

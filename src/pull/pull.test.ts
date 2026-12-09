@@ -416,7 +416,9 @@ test("[re-review] a persistently failing text fetch cannot monopolize the cap, a
 });
 
 test("--dry-run census: distinct, duplicates across pages, per-year counts, field names only", async () => {
-  const recs = Array.from({ length: 150 }, (_, i) => fakeRecording(i + 1, `${i < 20 ? 2025 : 2026}-0${1 + (i % 9)}-1${i % 10}T09:00:00`));
+  const recs = Array.from({ length: 150 }, (_, i) =>
+    fakeRecording(i + 1, `${i < 20 ? 2025 : 2026}-0${1 + (i % 9)}-1${i % 10}T09:00:00`, { is_team_file: i % 10 === 0 }),
+  );
   const h = harness({ recordings: recs });
   const { report } = await h.pull({ all: true, dryRun: true });
   assert.equal(report.listed, 150);
@@ -424,6 +426,26 @@ test("--dry-run census: distinct, duplicates across pages, per-year counts, fiel
   assert.equal(report.census?.duplicates, 0);
   assert.deepEqual(report.census?.byYear, { "2025": 20, "2026": 130 });
   assert.equal(report.census?.fields.id, 150);
+  assert.deepEqual(report.census?.flags.is_team_file, { true: 15, false: 135 });
+  assert.equal(Object.values(report.census?.byMonth ?? {}).reduce((a, b) => a + b, 0), 150);
+  assert.ok(h.lines.some((l) => /is_team_file: true 15 · false 135/.test(l)));
   assert.ok(h.lines.some((l) => /distinct recordings: 150 · duplicates across pages: 0/.test(l)));
   assert.ok(h.lines.every((l) => !/of_fake|Synthetic/.test(l)), "census output carries no ids or titles");
+});
+
+test("a host refused by the allowlist is retried on the very next run, not after backoff", async () => {
+  const r = fakeRecording(1, "2026-11-04T09:00:00");
+  const fake = new FakePlaud({ recordings: [r] });
+  const root = tempRoot("archive");
+  const p = parsePipelineSettings({ PLAUDPORT_ARCHIVE_ROOT: root });
+  const cfg = (p.ok ? p.config : null) as PipelineConfig;
+  let allow = false;
+  const run = (at: Date) =>
+    runPull({ since: "2026-11-01" }, { cfg, openSource: () => fake.open(), isAllowedHost: () => allow, now: () => at, rand: () => 0.5, log: () => {} });
+  const first = await run(T);
+  assert.equal(first.report.audio.failed, 1);
+  assert.deepEqual(first.report.blockedHosts, ["127.0.0.1"]);
+  allow = true; // the owner adds the host
+  const second = await run(new Date(T.getTime() + 60_000)); // one minute later
+  assert.equal(second.report.audio.ok, 1, "retried immediately");
 });

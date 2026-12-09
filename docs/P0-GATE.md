@@ -10,8 +10,8 @@ never recording ids, titles or transcript text. A check not yet run is
 
 | # | Check | Class | Status | Evidence |
 |---|---|---|---|---|
-| G1 | `pull --all --dry-run` lists the whole library; total = Plaud web count | b | **open — counts disagree** (2026-12-09, owner): investigating | listed: 1,100 over 12 pages (11 full + 1 empty) · web "Recordings" folder: 1,001 · distinct/duplicates: pending the census re-run · 429s: — |
-| G1a | Same via the local `@plaud-ai/mcp` process confirms filtered paging (F2) | b | **pending** — owner, same run as G1 | pages: — · distinct ids = listed? — |
+| G1 | `pull --all --dry-run` lists the whole library; total = Plaud web count | b | **open — counts disagree** (2026-12-09, owner): investigating | listed: 1,100 over 12 pages (11 full + 1 empty) · web "My files → Recordings": 1,001 · all 1,100 have a 2026 `start_at` (is 2025 missing?) · new 4.0 fields `is_team_file`, `contributed_at` — team-file count pending the next census |
+| G1a | Same via the local `@plaud-ai/mcp` process confirms filtered paging (F2) | b | **distinctness: pass** (2026-12-09, owner) | 1,100 distinct ids, 0 duplicates across 12 pages (0.3.14, legacy route) |
 | G1c | Real `pull --all`; `audio_ok` count = listed (minus audio-less); `report --verify-audio 20` all match | b (+a) | **(a) pass** on the fake (`pull.test.ts`, demo step 7) · **(b) pending** — owner | audio_ok: — / listed: — · sample: —/— |
 | G2 | Dense day (≥ 10): `pull --since D --until D --dry-run` = web count for D | b | **pending** — owner picks D | listed: — · web: — |
 | G3 | Expired URL. (a) `PLAUDPORT_DEBUG_URL_AGE_HOURS=25` → refresh, attempts 0; (b) a real URL kept past 24 h → storage refuses it (403) → a refreshed URL downloads the archived bytes | a + b | **(a) pass** (`pull.test.ts`: forced age and a real 403 from the fake; the helper itself: `gate/g3b.test.ts`) · **(b) pending** — owner: `plaudport gate g3b start` after the first pull, `plaudport gate g3b finish` ≥ 24 h later | (b): paste the `finish` output — refused (HTTP —), refreshed download yes/no, sha256 matches yes/no |
@@ -41,10 +41,13 @@ the owner question in PR #12.
 - **R2 — refresh-token lifetime.** `plaudport doctor` prints the refresh
   token's expiry date after `login`; record it here, and the date of the
   first `AuthError` (exit 4) if one happens.
-- **Audio host.** If the first live pull logs `audio host … is not in
-  PLAUD_ALLOWED_HOSTS`, the presigned audio URLs come from a storage host the
-  default allowlist does not name. Record the hostname here and add it to the
-  default in `src/config.ts` + `.env.example` (a PRD §4 fact).
+- **Audio host — found 2026-12-09.** The first live pull (one day, 8
+  recordings) refused all 8 downloads: `get_file`'s presigned audio comes from
+  `prod-plaud-content-storage.s3-accelerate.amazonaws.com`. Added to the
+  default allowlist and `.env.example`; a refused host now retries on the next
+  run instead of backing off. Same run: transcript, polished transcript,
+  outline and note were **present on 8/8** (Plaud text reads on 4.0 data);
+  highlights still pending.
 - **Rate limits (R3).** `report` prints requests and 429s for the last run.
 
 ## Pending by design (class c)
