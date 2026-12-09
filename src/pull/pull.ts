@@ -93,6 +93,11 @@ export interface DryRunCensus {
   fields: Record<string, number>;
   /** Boolean listing fields → how many items are true / false. */
   flags: Record<string, { true: number; false: number }>;
+  /** Sum of listed recordings' duration, and of those not yet archived. */
+  durationMs: number;
+  newDurationMs: number;
+  /** newDurationMs × the archive's measured bytes per ms; null with no audio yet. */
+  estimatedNewAudioBytes: number | null;
 }
 
 export interface PullReport {
@@ -232,6 +237,12 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     const ledger = existsSync(ledgerPath(root)) ? new Ledger(ledgerPath(root), { readonly: true }) : null;
     const known = ledger?.allIds() ?? new Set<string>();
     const window = plannedWindow(opts, readDiscoveryState(root), ledger?.maxStartAt() ?? null, cfg.overlapDays, t0);
+    // Audio bytes per millisecond of recording, from what is already archived.
+    const rate = ledger
+      ? (ledger.db
+          .prepare("SELECT SUM(audio_bytes) b, SUM(duration_ms) d FROM recordings WHERE audio_state='audio_ok' AND duration_ms > 0")
+          .get() as { b: number | null; d: number | null })
+      : null;
     ledger?.close();
     report.run.window = window;
     const source = await deps.openSource();
@@ -239,7 +250,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     // the owner compare the listing with the Plaud app (G1/G1a) and spot shape
     // changes such as Plaud 4.0's.
     const seen = new Set<string>();
-    const census: DryRunCensus = { distinct: 0, duplicates: 0, byYear: {}, byMonth: {}, fields: {}, flags: {} };
+    const census: DryRunCensus = { distinct: 0, duplicates: 0, byYear: {}, byMonth: {}, fields: {}, flags: {}, durationMs: 0, newDurationMs: 0, estimatedNewAudioBytes: null };
     try {
       for (let page = 1; ; page++) {
         const items = await source.list(window, { page, pageSize: PAGE_SIZE });
@@ -251,7 +262,11 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
             continue;
           }
           seen.add(it.id);
-          if (!known.has(it.id)) report.newIds++;
+          if (!known.has(it.id)) {
+            report.newIds++;
+            census.newDurationMs += it.durationMs ?? 0;
+          }
+          census.durationMs += it.durationMs ?? 0;
           const y = it.startAt.slice(0, 4);
           census.byYear[y] = (census.byYear[y] ?? 0) + 1;
           const mo = it.startAt.slice(0, 7);
@@ -270,6 +285,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
         if (items.length < PAGE_SIZE) break;
       }
       census.distinct = seen.size;
+      if (rate?.b && rate.d) census.estimatedNewAudioBytes = Math.round((rate.b / rate.d) * census.newDurationMs);
       report.census = census;
     } catch (e) {
       report.outcome = e instanceof AuthError ? "auth" : "error";
@@ -287,6 +303,13 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
       log(`  by month: ${Object.entries(c.byMonth).sort().map(([m, n]) => `${m} ${n}`).join(", ") || "—"}`);
       log(`  listing fields: ${Object.entries(c.fields).sort().map(([k, n]) => (n === c.distinct ? k : `${k} (${n})`)).join(", ") || "—"}`);
       for (const [k, f] of Object.entries(c.flags).sort()) log(`  ${k}: true ${f.true} · false ${f.false}`);
+      const h = (ms: number) => (ms / 3_600_000).toFixed(1);
+      log(`  recorded time: ${h(c.durationMs)} h listed · ${h(c.newDurationMs)} h not yet archived`);
+      log(
+        c.estimatedNewAudioBytes === null
+          ? "  disk estimate: archive some audio first (e.g. one day) to measure size per hour"
+          : `  disk estimate for the rest: ~${(c.estimatedNewAudioBytes / 1e9).toFixed(1)} GB of audio (from the size per hour of audio already archived)`,
+      );
     }
     return { exitCode: report.outcome === "auth" ? EXIT.auth : report.outcome === "error" ? EXIT.error : EXIT.ok, report };
   }

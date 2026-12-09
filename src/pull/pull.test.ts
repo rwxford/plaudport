@@ -544,3 +544,17 @@ test("discovery state: pending widens, completion advances coverage and clears o
   // No state file yet: fall back to the ledger's newest recording.
   assert.deepEqual(plannedWindow({}, null, "2026-11-01T10:00:00.000Z", 14, T), { from: "2026-10-17", to: "2026-11-06" });
 });
+
+test("--dry-run estimates disk for the rest from the archive's measured bytes per hour", async () => {
+  const recs = [1, 2, 3].map((n) => fakeRecording(n, `2026-11-0${n}T09:00:00`, { duration: 3_600_000 }));
+  const h = harness({ recordings: recs });
+  const dry0 = await h.pull({ all: true, dryRun: true });
+  assert.equal(dry0.report.census?.estimatedNewAudioBytes, null, "nothing archived yet: no estimate");
+  assert.equal(dry0.report.census?.durationMs, 3 * 3_600_000);
+  await h.pull({ since: "2026-11-01", until: "2026-11-01" }); // archive one hour of audio
+  const bytes = h.row(recs[0]!.id).row!.audio_bytes!;
+  const dry = await h.pull({ all: true, dryRun: true }, new Date(T.getTime() + 60_000));
+  assert.equal(dry.report.census?.newDurationMs, 2 * 3_600_000);
+  assert.equal(dry.report.census?.estimatedNewAudioBytes, 2 * bytes);
+  assert.ok(h.lines.some((l) => /disk estimate for the rest: ~/.test(l)));
+});

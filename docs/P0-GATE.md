@@ -47,7 +47,12 @@ the owner question in PR #12.
   default allowlist and `.env.example`; a refused host now retries on the next
   run instead of backing off. Same run: transcript, polished transcript,
   outline and note were **present on 8/8** (Plaud text reads on 4.0 data);
-  highlights still pending.
+  highlights still pending. Retry after the fix (2026-12-09, owner): **audio 8/8
+  ok, `report --verify-audio 8` 8/8 match**, 17 requests for the run (41
+  before re-checks fetched only pending artifacts). Archive size for the 8:
+  248 MB (~31 MB per recording) — a whole-library backfill (~1,100) likely
+  exceeds the 12.9 GB free on the owner's Mac; `--dry-run` now estimates it
+  from recorded hours.
 - **Rate limits (R3).** `report` prints requests and 429s for the last run.
 
 ## Pending by design (class c)
