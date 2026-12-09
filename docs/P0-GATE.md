@@ -10,7 +10,7 @@ never recording ids, titles or transcript text. A check not yet run is
 
 | # | Check | Class | Status | Evidence |
 |---|---|---|---|---|
-| G1 | `pull --all --dry-run` lists the whole library; total = Plaud web count | b | **pending** — owner, after `doctor --install-mcp` + `login` | listed: — · web: — · pages: — · 429s: — |
+| G1 | `pull --all --dry-run` lists the whole library; total = Plaud web count | b | **open — counts disagree** (2026-12-09, owner): investigating | listed: 1,100 over 12 pages (11 full + 1 empty) · web "Recordings" folder: 1,001 · distinct/duplicates: pending the census re-run · 429s: — |
 | G1a | Same via the local `@plaud-ai/mcp` process confirms filtered paging (F2) | b | **pending** — owner, same run as G1 | pages: — · distinct ids = listed? — |
 | G1c | Real `pull --all`; `audio_ok` count = listed (minus audio-less); `report --verify-audio 20` all match | b (+a) | **(a) pass** on the fake (`pull.test.ts`, demo step 7) · **(b) pending** — owner | audio_ok: — / listed: — · sample: —/— |
 | G2 | Dense day (≥ 10): `pull --since D --until D --dry-run` = web count for D | b | **pending** — owner picks D | listed: — · web: — |
@@ -20,6 +20,21 @@ never recording ids, titles or transcript text. A check not yet run is
 | G6 | `pull --reconcile` reports 0 defects after G1 | b | **(a) pass** on the fake · **(b) pending** — owner | defects: — |
 | G7 | `index rebuild` reproduces the derived tables (`recordings`, `recording_artifacts`, `sync_lag_samples`) | a + b | **(a) pass** (`ledger.test.ts`, demo step 7) · **(b) pending** — owner, after G1c | dump diff: — |
 | G8 | Every automated test (T2–T11) green in CI | a | pass locally (`npm test`, `npm run demo`); CI: see the PR | — |
+
+## Plaud 4.0 (found 2026-12-09)
+
+Plaud shipped 4.0 (desktop 4.3) after the plan was approved, and
+`@plaud-ai/mcp` moved from the pinned 0.3.14 to 0.3.18 (2026-11-30 → 12-07).
+The new versions add a V2 recording service (`list_recordings` with cursors,
+`get_recording`, `read_content`, folders via `list_folder`/`get_node`, a
+`get_changes` feed, Team Files, and write tools) and call the tools P0 uses
+(`list_files`, `get_file`, `get_transcript`, `get_note`) **legacy**: they keep
+working on the old authorization, but a 4.0-upgraded login may be refused with
+"use list_recordings instead". On 2026-12-09 the pinned 0.3.14 still listed the
+library (G1 above), so the legacy route works today. Whether audio, transcripts
+and notes still read correctly on 4.0 data is unverified (a one-day real pull
+answers it). The PRD §4 assumptions need revisiting before P0 can close; see
+the owner question in PR #12.
 
 ## Also to record during the live run
 

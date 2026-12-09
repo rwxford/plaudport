@@ -414,3 +414,16 @@ test("[re-review] a persistently failing text fetch cannot monopolize the cap, a
   assert.equal(h.row(a.id).arts.note, "pending");
   assert.equal(h.row(b.id).arts.outline, "absent", "B, checked before, does age out");
 });
+
+test("--dry-run census: distinct, duplicates across pages, per-year counts, field names only", async () => {
+  const recs = Array.from({ length: 150 }, (_, i) => fakeRecording(i + 1, `${i < 20 ? 2025 : 2026}-0${1 + (i % 9)}-1${i % 10}T09:00:00`));
+  const h = harness({ recordings: recs });
+  const { report } = await h.pull({ all: true, dryRun: true });
+  assert.equal(report.listed, 150);
+  assert.equal(report.census?.distinct, 150);
+  assert.equal(report.census?.duplicates, 0);
+  assert.deepEqual(report.census?.byYear, { "2025": 20, "2026": 130 });
+  assert.equal(report.census?.fields.id, 150);
+  assert.ok(h.lines.some((l) => /distinct recordings: 150 · duplicates across pages: 0/.test(l)));
+  assert.ok(h.lines.every((l) => !/of_fake|Synthetic/.test(l)), "census output carries no ids or titles");
+});

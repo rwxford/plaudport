@@ -80,6 +80,14 @@ export interface PullDeps {
   downloadIdleTimeoutMs?: number;
 }
 
+export interface DryRunCensus {
+  distinct: number;
+  duplicates: number;
+  byYear: Record<string, number>;
+  /** Listing field name → how many distinct items carry it. */
+  fields: Record<string, number>;
+}
+
 export interface PullReport {
   run: { id: string; kind: "pull" | "reconcile"; startedAt: string; finishedAt: string; window: { from: string; to: string } | null; dryRun: boolean };
   listed: number;
@@ -93,6 +101,8 @@ export interface PullReport {
   errors: Record<string, number>;
   source: { requests: number; rateLimited: number; retries: number };
   sweep: Omit<SweepResult, "corrupt" | "fellBack"> & { corrupt: number; fellBack: number };
+  /** --dry-run only: counts and field names, never ids or values. */
+  census?: DryRunCensus;
   /** Audio hosts refused by PLAUD_ALLOWED_HOSTS (hostnames only). */
   blockedHosts: string[];
   /** Ids only when redaction is off. */
@@ -194,14 +204,33 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     ledger?.close();
     report.run.window = window;
     const source = await deps.openSource();
+    // Diagnostic census (counts and field NAMES only, never ids or values): lets
+    // the owner compare the listing with the Plaud app (G1/G1a) and spot shape
+    // changes such as Plaud 4.0's.
+    const seen = new Set<string>();
+    const census: DryRunCensus = { distinct: 0, duplicates: 0, byYear: {}, fields: {} };
     try {
       for (let page = 1; ; page++) {
         const items = await source.list(window, { page, pageSize: PAGE_SIZE });
         report.pages++;
         report.listed += items.length;
-        for (const it of items) if (!known.has(it.id)) report.newIds++;
+        for (const it of items) {
+          if (seen.has(it.id)) {
+            census.duplicates++;
+            continue;
+          }
+          seen.add(it.id);
+          if (!known.has(it.id)) report.newIds++;
+          const y = it.startAt.slice(0, 4);
+          census.byYear[y] = (census.byYear[y] ?? 0) + 1;
+          if (it.raw && typeof it.raw === "object") {
+            for (const k of Object.keys(it.raw as object)) census.fields[k] = (census.fields[k] ?? 0) + 1;
+          }
+        }
         if (items.length < PAGE_SIZE) break;
       }
+      census.distinct = seen.size;
+      report.census = census;
     } catch (e) {
       report.outcome = e instanceof AuthError ? "auth" : "error";
       report.note = e instanceof AuthError ? e.message : `listing failed (${(e as { errorClass?: string }).errorClass ?? "error"})`;
@@ -211,6 +240,12 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     }
     report.run.finishedAt = now().toISOString();
     log(`dry run: ${report.listed} listed over ${report.pages} page(s), ${report.newIds} not yet in the archive (window ${window.from} → ${window.to})`);
+    if (report.census) {
+      const c = report.census;
+      log(`  distinct recordings: ${c.distinct} · duplicates across pages: ${c.duplicates}`);
+      log(`  by year (start_at, UTC): ${Object.entries(c.byYear).sort().map(([y, n]) => `${y} ${n}`).join(", ") || "—"}`);
+      log(`  listing fields: ${Object.entries(c.fields).sort().map(([k, n]) => (n === c.distinct ? k : `${k} (${n})`)).join(", ") || "—"}`);
+    }
     return { exitCode: report.outcome === "auth" ? EXIT.auth : report.outcome === "error" ? EXIT.error : EXIT.ok, report };
   }
 
