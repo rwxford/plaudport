@@ -15,7 +15,7 @@ export function createPlaudWebSource(): RecordingSource {
     name: "plaud-web",
     list: async () => no(),
     detail: async () => no(),
-    text: async () => no(),
+    text: async (_id: string, _want?: unknown) => no(),
     health: async () => ({ ok: false, note: "plaud-web source not implemented (P0 stub)" }),
     stats: () => ({ requests: 0, rateLimited: 0, retries: 0 }),
     close: async () => {},

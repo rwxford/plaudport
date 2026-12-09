@@ -179,8 +179,10 @@ export function observe(t: PlaudText): Partial<Record<Artifact, boolean | "absen
   };
 }
 
+const BLOCK_OF = { transcript: "transaction", polish: "transaction_polish", outline: "outline", highlights: "mark_memo" } as const;
+
 function artifactBody(t: PlaudText, a: Artifact): string {
-  const block = { transcript: "transaction", polish: "transaction_polish", outline: "outline", highlights: "mark_memo" } as const;
+  const block = BLOCK_OF;
   const body = a === "note" ? t.note ?? [] : t.transcript.find((x) => x.block === block[a])?.items ?? [];
   // Defense in depth: the adapter strips signed links already.
   return JSON.stringify(stripSecrets(body), null, 2) + "\n";
@@ -386,7 +388,13 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
         m = { ...m, states: { ...m.states, textLastAttemptAt: at.toISOString() } };
         let t: PlaudText;
         try {
-          t = await source.text(row.id);
+          // Fetch only what is still pending (one get_transcript per block,
+          // one get_note): a bundle waiting on its highlights alone costs one call.
+          const pend = ARTIFACTS.filter((a) => m.states.artifacts[a].state === "pending");
+          t = await source.text(row.id, {
+            blocks: pend.filter((a) => a !== "note").map((a) => BLOCK_OF[a as Exclude<Artifact, "note">]),
+            note: pend.includes("note"),
+          });
         } catch (e) {
           if (e instanceof AuthError) throw e;
           report.text.errors++;

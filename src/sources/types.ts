@@ -50,8 +50,12 @@ export interface RecordingSource {
   readonly name: "plaud-mcp" | "plaud-web" | "file" | "share";
   list(window: { from: string; to: string }, page: { page: number; pageSize: number }): Promise<RecordingSummary[]>;
   detail(id: string): Promise<RecordingDetail>;
-  /** All four transcript blocks (every cursor page) plus the note. */
-  text(id: string): Promise<PlaudText>;
+  /**
+   * Transcript blocks (every cursor page) plus the note. `want` limits the
+   * fetch to what is still needed; omitted, everything is fetched. A block not
+   * fetched is absent from `transcript`; an unfetched note is `null`.
+   */
+  text(id: string, want?: { blocks: TranscriptBlockName[]; note: boolean }): Promise<PlaudText>;
   health(): Promise<{ ok: boolean; note: string }>;
   stats(): SourceStats;
   close(): Promise<void>;

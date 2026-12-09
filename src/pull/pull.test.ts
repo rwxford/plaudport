@@ -449,3 +449,17 @@ test("a host refused by the allowlist is retried on the very next run, not after
   const second = await run(new Date(T.getTime() + 60_000)); // one minute later
   assert.equal(second.report.audio.ok, 1, "retried immediately");
 });
+
+test("re-checks fetch only the still-pending artifacts (one call for highlights alone)", async () => {
+  const r = fakeRecording(1, "2026-11-04T09:00:00", {
+    artifacts: { ...fullArtifacts(), highlights: { after: 1000, items: [{ t: 1 }] } }, // never arrives
+  });
+  const h = harness({ recordings: [r] });
+  await h.pull({ since: "2026-11-01" });
+  assert.equal(h.row(r.id).arts.highlights, "pending");
+  const before = h.fake.state().calls;
+  await h.pull({}, new Date(T.getTime() + 3600_000));
+  const after = h.fake.state().calls;
+  assert.equal((after.get_transcript ?? 0) - (before.get_transcript ?? 0), 1, "one get_transcript (mark_memo only)");
+  assert.equal((after.get_note ?? 0) - (before.get_note ?? 0), 0, "no get_note: the note is already present");
+});

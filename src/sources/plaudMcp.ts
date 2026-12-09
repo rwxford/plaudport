@@ -321,9 +321,11 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
         rawDetail: stripSecrets(r.data),
       };
     },
-    async text(id): Promise<PlaudText> {
+    async text(id, want): Promise<PlaudText> {
       const transcript: TranscriptBlock[] = [];
-      for (const b of ["transaction", "transaction_polish", "outline", "mark_memo"] as const) transcript.push(await block(id, b));
+      const blocks = want?.blocks ?? (["transaction", "transaction_polish", "outline", "mark_memo"] as const);
+      for (const b of blocks) transcript.push(await block(id, b));
+      if (want && !want.note) return { transcript, note: null };
       const noteText = await callTool("get_note", { file_id: id });
       const inner = unwrapUntrusted(noteText);
       let note: unknown[] | null = null;
