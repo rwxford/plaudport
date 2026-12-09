@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PipelineConfig } from "../config.js";
 import { AUDIO, absDir, ledgerPath, META, recordingRelDir, reportsDir } from "../archive/layout.js";
+import { ensureDirDurable } from "../archive/fsx.js";
 import { ArchiveLock } from "../archive/lock.js";
 import { ARTIFACT_FILE, ARTIFACTS, type Artifact, type Manifest } from "../archive/manifest.js";
 import {
@@ -20,12 +21,14 @@ import {
   withRevision,
   writeRevision,
   type MetaDoc,
+  type ReadResult,
   type RevisionFiles,
 } from "../archive/revision.js";
 import { Ledger } from "../ledger/db.js";
 import { sweepArchive, type SweepResult } from "../ledger/sweep.js";
 import { stripSecrets } from "../sources/plaudMcp.js";
 import { AuthError, type PlaudText, type RecordingDetail, type RecordingSource, type RecordingSummary } from "../sources/types.js";
+import { afterComplete, readDiscoveryState, withPending, writeDiscoveryState, type DiscoveryState } from "./discoveryState.js";
 import { DownloadError, downloadToPart } from "./download.js";
 import {
   applyTextCheck,
@@ -135,6 +138,28 @@ export function computeWindow(
   return { from, to };
 }
 
+/**
+ * The window a pull lists: from what a completed listing covered (or, with no
+ * discovery state yet, the ledger's newest recording), widened to include any
+ * unfinished earlier listing unless the owner gave an explicit range.
+ */
+export function plannedWindow(
+  opts: Pick<PullOptions, "since" | "until" | "all" | "reconcile">,
+  prior: DiscoveryState | null,
+  ledgerMax: string | null,
+  overlapDays: number,
+  now: Date,
+): { from: string; to: string } {
+  const base = prior ? prior.coveredMaxStartAt : ledgerMax;
+  const w = computeWindow(opts, base, overlapDays, now);
+  const explicit = opts.since || opts.until || opts.all || opts.reconcile;
+  if (!explicit && prior?.pending) {
+    if (prior.pending.from < w.from) w.from = prior.pending.from;
+    if (prior.pending.to > w.to) w.to = prior.pending.to;
+  }
+  return w;
+}
+
 function blank(runId: string, kind: "pull" | "reconcile", startedAt: string, dryRun: boolean): PullReport {
   return {
     run: { id: runId, kind, startedAt, finishedAt: startedAt, window: null, dryRun },
@@ -206,7 +231,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
   if (opts.dryRun) {
     const ledger = existsSync(ledgerPath(root)) ? new Ledger(ledgerPath(root), { readonly: true }) : null;
     const known = ledger?.allIds() ?? new Set<string>();
-    const window = computeWindow(opts, ledger?.maxStartAt() ?? null, cfg.overlapDays, t0);
+    const window = plannedWindow(opts, readDiscoveryState(root), ledger?.maxStartAt() ?? null, cfg.overlapDays, t0);
     ledger?.close();
     report.run.window = window;
     const source = await deps.openSource();
@@ -267,7 +292,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
   }
 
   // --- 0. lock ---------------------------------------------------------------------
-  mkdirSync(root, { recursive: true, mode: 0o700 });
+  ensureDirDurable(root);
   const lock = ArchiveLock.tryAcquire(root, t0);
   if (!lock) {
     report.outcome = "busy";
@@ -292,7 +317,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
         const row = ledger.get(id);
         if (!row) continue;
         const dir = absDir(root, row.dir);
-        const r = readRecording(dir);
+        const r = readReconciled(dir, t0);
         if (r.status !== "ok") continue;
         const arts = reopenAbsent(r.manifest.states.artifacts);
         const bundle = deriveBundle(arts);
@@ -306,9 +331,17 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     source = await deps.openSource();
 
     // --- 1. window ----------------------------------------------------------------
-    const window = computeWindow(opts, ledger.maxStartAt(), cfg.overlapDays, t0);
+    // From what a COMPLETED listing covered, not the ledger's newest recording
+    // (an interrupted listing saves its newest items first). An unfinished
+    // earlier listing is resumed by widening an ordinary window to include it.
+    const prior = readDiscoveryState(root);
+    const window = plannedWindow(opts, prior, ledger.maxStartAt(), cfg.overlapDays, t0);
     report.run.window = window;
     const knownAtStart = ledger.allIds();
+    let state: DiscoveryState = prior ?? { schema: 1, coveredMaxStartAt: null, pending: null };
+    state = withPending(state, window);
+    writeDiscoveryState(root, state);
+    let listedMax: string | null = null;
 
     // --- 2. discovery, manifest-first ----------------------------------------------
     for (let page = 1; page < 100_000; page++) {
@@ -316,6 +349,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
       report.pages++;
       report.listed += items.length;
       for (const it of items) {
+        if (!listedMax || it.startAt > listedMax) listedMax = it.startAt;
         const isNew = !knownAtStart.has(it.id);
         if (isNew && opts.reconcile) {
           report.defects++;
@@ -331,6 +365,8 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
       }
       if (items.length < PAGE_SIZE) break;
     }
+    // The listing ran to the end: only now does the window's base advance.
+    writeDiscoveryState(root, afterComplete(state, window, listedMax));
     if (report.defects) log(`WARN discovery defect: ${report.defects} recording(s) in Plaud were missing from the ledger (FR1d); now archived`);
 
     // --- 3. audio ----------------------------------------------------------------------
@@ -338,7 +374,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     for (const row of ledger.audioDue(now())) {
       report.audio.attempted++;
       const dir = absDir(root, row.dir);
-      const r = readRecording(dir);
+      const r = readReconciled(dir, now());
       if (r.status !== "ok") continue;
       const res = await fetchAudio(source, row.id, dir, deps, cfg, now, report);
       let m = r.manifest;
@@ -372,10 +408,10 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     let fetches = 0;
     for (const row of ledger.textPending()) {
       const dir = absDir(root, row.dir);
-      const r = readRecording(dir);
-      if (r.status !== "ok") continue;
       const at = now();
-      let m = (r.fellBack && reconcileManifestWithRevision(r.manifest, r.rev, at)) || r.manifest;
+      const r = readReconciled(dir, at);
+      if (r.status !== "ok") continue;
+      let m = r.manifest;
       const overdue = pastTextDeadline(m.states.textPendingSince, at, cfg.textTimeoutDays);
       if (overdue && everChecked(m.states.artifacts)) {
         const arts = applyTextCheck(m.states.artifacts, { pastDeadline: true }, at);
@@ -509,6 +545,21 @@ function readMeta(dir: string, rev: { rev: string; artifacts: Record<string, str
   }
 }
 
+/**
+ * Read a recording; if the read fell back to an older revision, reopen the
+ * artifacts only the unverifiable revision held and commit that, so no step
+ * (discovery, audio, text, recheck) indexes or carries forward a `present`
+ * artifact whose file is gone (FR14b; private review of 95fcf41, finding 2).
+ */
+function readReconciled(dir: string, at: Date): ReadResult {
+  const r = readRecording(dir);
+  if (r.status !== "ok" || !r.fellBack) return r;
+  const fixed = reconcileManifestWithRevision(r.manifest, r.rev, at);
+  if (!fixed) return r;
+  commitManifest(dir, fixed);
+  return { ...r, manifest: fixed };
+}
+
 /** §6 step 0 for one listed item. */
 function discover(root: string, ledger: Ledger, it: RecordingSummary, at: Date): "initialized" | "adopted" | "corrupt" {
   const row = ledger.get(it.id);
@@ -517,11 +568,11 @@ function discover(root: string, ledger: Ledger, it: RecordingSummary, at: Date):
   const facts = { id: it.id, startAt: it.startAt, createdAt: it.createdAt, durationMs: it.durationMs, name: it.name, serialNumber: it.serialNumber };
 
   if (existsSync(dir)) {
-    let r = readRecording(dir);
+    let r = readReconciled(dir, at);
     if (r.status === "no-manifest") {
       const done = completeInterruptedInit(dir); // from meta.json, or removed if empty
       if (done.kind === "removed") return init();
-      r = readRecording(dir);
+      r = readReconciled(dir, at);
     }
     if (r.status === "corrupt") return "corrupt";
     if (r.status !== "ok") return init();

@@ -1,5 +1,5 @@
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 
 /**
  * Durable filesystem primitives for the archive (PRD FR14b, P0-PLAN §6).
@@ -117,4 +117,18 @@ export function mkdirsDurable(target: string, stopAt: string): string[] {
 export function removeTree(path: string): void {
   emit({ op: "remove", path });
   rmSync(path, { recursive: true, force: true });
+}
+
+/**
+ * Create `target` and any missing parents, fsyncing each new directory and
+ * its parent up through the nearest pre-existing ancestor, so a power loss
+ * cannot drop the archive root itself (private review of 95fcf41, finding 4).
+ * A no-op when `target` already exists.
+ */
+export function ensureDirDurable(target: string): string[] {
+  const abs = resolve(target);
+  let ancestor = abs;
+  while (!existsSync(ancestor) && ancestor !== dirname(ancestor)) ancestor = dirname(ancestor);
+  if (ancestor === abs) return [];
+  return mkdirsDurable(abs, ancestor);
 }

@@ -1,7 +1,8 @@
 import Database from "better-sqlite3";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
+import { ensureDirDurable } from "./fsx.js";
 import { lockDbPath, lockInfoPath, STATE_DIR } from "./layout.js";
 
 /**
@@ -48,7 +49,7 @@ export class ArchiveLock {
 
   /** Try once; `null` if another live process holds the lock. */
   static tryAcquire(root: string, now: Date = new Date()): ArchiveLock | null {
-    mkdirSync(join(root, STATE_DIR), { recursive: true, mode: 0o700 });
+    ensureDirDurable(join(root, STATE_DIR));
     let db: Database.Database | null = null;
     try {
       db = new Database(lockDbPath(root), { timeout: 0 });

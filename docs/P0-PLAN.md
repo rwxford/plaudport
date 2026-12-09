@@ -595,3 +595,15 @@ The re-review also saw one intermittent failure of the cross-process lock test.
 | # | Finding | Fix |
 |---|---|---|
 | CR-6 | **[P1, root-caused from the failure output]** A second acquirer got the lock while the holder reported `HELD`, with no busy error. Cause: the test holder dropped its `ArchiveLock` reference; the GC finalized the better-sqlite3 connection, closing the fd, and the OS released the lock while the process believed it held it. Reproduced deterministically with a forced GC. Production callers keep the reference until `release()`, so `pull`/`index rebuild` were not affected, but the guarantee must not depend on that. | `lock.ts` keeps a module-level strong reference to every held lock until `release()` or exit. Regression test (`hold-gc`: drop the reference, force GC, then contend) fails without the fix. The extended `SQLITE_BUSY_*` check added earlier stays as hardening; it did not explain this failure. |
+
+### Private review of `95fcf41` (target `main`, base `a6a8569`)
+
+Four findings, all fixed in one commit, each with a regression test that fails
+(or, for CR-9, hangs) on `95fcf41`:
+
+| # | Finding | Fix |
+|---|---|---|
+| CR-7 | **[P1]** Discovery saves recordings newest-first as it lists; an interrupted pull advanced the ledger's newest `start_at`, so the next ordinary window could start after older recordings never reached. | `src/pull/discoveryState.ts`: `.plaudport/discovery.json` (atomic, under the lock) records the newest `start_at` seen by a **completed** listing — the window's base — and any unfinished listing's range, which the next ordinary pull resumes. No file yet → the earlier behaviour. PRD FR1a v12. |
+| CR-8 | **[P1]** Discovery adopted a recording from its manifest without the fallback reconciliation, so after a corrupt newest revision a `present` note with no file stayed indexed and was never re-fetched on a resolved bundle. | One `readReconciled()` used by discovery, audio, text and `--recheck-text`: a fallback read reopens the artifacts the verifying revision lacks and commits that before anything is indexed. |
+| CR-9 | **[P2]** A write-stream error (disk full) while waiting for `drain` never resolved the wait and left a rejected promise unhandled. | Every wait races a single captured stream error; it becomes `DownloadError("disk_write")` and the attempt is recorded and retried. Test writes to `/dev/full`. |
+| CR-10 | **[P2]** A fresh archive root and its missing parents were created without syncing their directory entries. | `ensureDirDurable()` creates and fsyncs each new directory and its parent up to an existing ancestor; used for the archive root and `.plaudport/`. |

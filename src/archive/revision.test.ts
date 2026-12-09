@@ -262,3 +262,18 @@ test("property: random write/crash sequences never lose a verified committed rev
     }
   }
 });
+
+// Private review of 95fcf41, finding 4 [P2]: the archive root itself is durable.
+import { ensureDirDurable } from "./fsx.js";
+
+test("a fresh archive root and its missing parents are created durably", () => {
+  const base = tempRoot();
+  const root = join(base, "a", "b", "archive");
+  const ops = spy(() => ensureDirDurable(root));
+  for (const d of [join(base, "a"), join(base, "a", "b"), root]) {
+    assert.ok(ops.some((o) => o.op === "mkdir" && o.path === d), `created ${d}`);
+    assert.ok(ops.some((o) => o.op === "fsyncDir" && o.path === d), `fsynced ${d}`);
+  }
+  assert.ok(ops.some((o) => o.op === "fsyncDir" && o.path === base), "the pre-existing ancestor records the new entry");
+  assert.deepEqual(spy(() => ensureDirDurable(root)), [], "no-op once it exists");
+});

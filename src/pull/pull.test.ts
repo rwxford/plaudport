@@ -463,3 +463,84 @@ test("re-checks fetch only the still-pending artifacts (one call for highlights 
   assert.equal((after.get_transcript ?? 0) - (before.get_transcript ?? 0), 1, "one get_transcript (mark_memo only)");
   assert.equal((after.get_note ?? 0) - (before.get_note ?? 0), 0, "no get_note: the note is already present");
 });
+
+// --- private review of 95fcf41 ---------------------------------------------------------
+
+test("[private 2] an ordinary pull reopens an artifact lost to a revision fallback, even on a resolved bundle", async () => {
+  const r = fakeRecording(1, "2026-11-04T09:00:00", {
+    artifacts: { ...fullArtifacts(), note: { after: 1, items: [{ data_content: "n" }] } },
+  });
+  const h = harness({ recordings: [r] });
+  await h.pull({ since: "2026-11-01" });
+  await h.pull({}, new Date(T.getTime() + 3600_000)); // note arrives: rev-0003, bundle resolved
+  assert.equal(h.row(r.id).row?.text_bundle_state, "plaud_text_ok");
+  const m = h.manifest(r.id);
+  // Corrupt only the newest revision's note; the manifest is unchanged, so the
+  // startup sweep's fast path does not re-verify it — discovery must.
+  writeFile(join(m.dir, m.manifest.current.rev, "plaud", "note.json"), "tampered");
+  await h.pull({}, new Date(T.getTime() + 2 * 3600_000));
+  const after = h.manifest(r.id);
+  assert.equal(after.fellBack, false, "a new verified revision was written");
+  assert.ok(after.rev.artifacts["plaud/note.json"], "the note was fetched again");
+  assert.equal(h.row(r.id).arts.note, "present");
+});
+
+test("[private 1] an interrupted listing does not move the next window past recordings it never reached", async () => {
+  // 150 recordings, one per day: newest-first, page 1 holds the newest 100.
+  const start = Date.UTC(2026, 5, 1);
+  const recs = Array.from({ length: 150 }, (_, i) =>
+    fakeRecording(i + 1, new Date(start + i * DAY).toISOString().replace(".000Z", "")),
+  );
+  const fake = new FakePlaud({ recordings: recs });
+  const root = tempRoot("archive");
+  const p = parsePipelineSettings({ PLAUDPORT_ARCHIVE_ROOT: root });
+  const cfg = (p.ok ? p.config : null) as PipelineConfig;
+  const at = new Date(start + 151 * DAY);
+  let interrupt = true;
+  const openSource = async () => {
+    const s = await fake.open();
+    const list = s.list.bind(s);
+    s.list = async (w, pg) => {
+      if (interrupt && pg.page === 2) throw new Error("connection lost mid-listing");
+      return list(w, pg);
+    };
+    return s;
+  };
+  const deps = { cfg, openSource, isAllowedHost: (h: string) => h.startsWith("127.0.0.1"), rand: () => 0.5, log: () => {} };
+  const first = await runPull({ all: true }, { ...deps, now: () => at });
+  assert.equal(first.exitCode, EXIT.error, "the first pull was interrupted");
+  const l1 = new Ledger(ledgerPath(root), { readonly: true });
+  assert.equal(l1.count(), 100, "only the newest page was saved");
+  l1.close();
+  interrupt = false;
+  const second = await runPull({}, { ...deps, now: () => new Date(at.getTime() + 3600_000) }); // an ORDINARY pull
+  assert.equal(second.report.run.window?.from, "1970-01-01", "the unfinished --all window is resumed");
+  const l2 = new Ledger(ledgerPath(root), { readonly: true });
+  assert.equal(l2.count(), 150, "the 50 older recordings were discovered");
+  l2.close();
+  // Once a listing completes, the next ordinary window is the overlap again.
+  const third = await runPull({}, { ...deps, now: () => new Date(at.getTime() + 7200_000) });
+  assert.notEqual(third.report.run.window?.from, "1970-01-01");
+});
+
+import { afterComplete, withPending } from "./discoveryState.js";
+import { plannedWindow } from "./pull.js";
+
+test("discovery state: pending widens, completion advances coverage and clears only a covered pending range", () => {
+  const s0 = { schema: 1 as const, coveredMaxStartAt: null, pending: null };
+  const s1 = withPending(s0, { from: "1970-01-01", to: "2026-11-06" });
+  assert.deepEqual(s1.pending, { from: "1970-01-01", to: "2026-11-06" });
+  // A narrower completed listing does not clear a wider unfinished one.
+  const s2 = afterComplete(withPending(s1, { from: "2026-10-20", to: "2026-11-06" }), { from: "2026-10-20", to: "2026-11-06" }, "2026-11-05T09:00:00.000Z");
+  assert.deepEqual(s2.pending, { from: "1970-01-01", to: "2026-11-06" });
+  assert.equal(s2.coveredMaxStartAt, "2026-11-05T09:00:00.000Z");
+  const s3 = afterComplete(s2, { from: "1970-01-01", to: "2026-11-07" }, "2026-11-01T00:00:00.000Z");
+  assert.equal(s3.pending, null, "a covering listing clears it");
+  assert.equal(s3.coveredMaxStartAt, "2026-11-05T09:00:00.000Z", "coverage never moves backwards");
+  // The planned window resumes an unfinished range unless the owner gave one.
+  const resume = { schema: 1 as const, coveredMaxStartAt: "2026-11-05T09:00:00.000Z", pending: { from: "2026-01-01", to: "2026-11-06" } };
+  assert.equal(plannedWindow({}, resume, null, 14, T).from, "2026-01-01");
+  assert.equal(plannedWindow({ since: "2026-11-01" }, resume, null, 14, T).from, "2026-11-01");
+  // No state file yet: fall back to the ledger's newest recording.
+  assert.deepEqual(plannedWindow({}, null, "2026-11-01T10:00:00.000Z", 14, T), { from: "2026-10-17", to: "2026-11-06" });
+});

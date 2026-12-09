@@ -1,6 +1,6 @@
 # PRD — Plaud as Capture Device, Everything Else Local ("PlaudPort v2")
 
-**Status:** v11, approved · P0 **implemented; live-account gate pending** (`P0-GATE.md`) · **Owner:** Ross Weatherford (rwxford) ·
+**Status:** v12, approved · P0 **implemented; live-account gate pending** (`P0-GATE.md`) · **Owner:** Ross Weatherford (rwxford) ·
 **Priority:** primary. Supersedes `PRD-SHARE-IMPORT.md` as the main line of work;
 share import and the upload path (`UPLOAD-API.md`) become sub-features of this one.
 
@@ -25,6 +25,7 @@ share import and the upload path (`UPLOAD-API.md`) become sub-features of this o
 | v9 | 2026-11-09 | FR14b lock → **OS-held exclusive lock** (held across suspension, released on exit) replacing the user-space lease+fence, which had a check-then-write TOCTOU; and names a dir with **no committed manifest** an *interrupted initialization* (recovered under the lock), distinct from a corrupt committed manifest | P0-PLAN v3 review — Codex request-changes (R3-1 fencing TOCTOU, R3-2 interrupted init); see `P0-PLAN.md` §0 |
 | v10 | 2026-11-10 | P0 implementation findings: §4 records the pinned `@plaud-ai/mcp` 0.3.14 facts (sign-in is the package's `login` tool — there is no `login` CLI subcommand; date filters use the MCP process's local timezone; recording data arrives wrapped in a random-named untrusted tag; the package reads `PLAUD_API_BASE` from its environment, so PlaudPort spawns it with a minimal env); FR1b: an explicitly **empty** highlights block resolves `absent` at once; FR1d wording matches the behaviour (defect logged, then archived); FR14 directory is `<id>/` (no title slug); O1 status updated | P0 implementation; see `P0-PLAN.md` §12 |
 | v11 | 2026-12-09 | §4 records Plaud 4.0 facts from the first live runs: presigned audio is served from `prod-plaud-content-storage.s3-accelerate.amazonaws.com` (default allowlist updated); `@plaud-ai/mcp` 0.3.15–0.3.18 add a V2 recording service and call P0's tools legacy; listing items gain `is_team_file` and `contributed_at` | P0 live gate (owner); see `P0-GATE.md` |
+| v12 | 2026-12-09 | FR1a: the overlap window reaches back from the newest recording seen by a **completed** listing, and an unfinished listing's range is resumed by the next ordinary pull (an interrupted newest-first listing must not advance the window past recordings it never reached) | Private review of PR #12 at `95fcf41`, finding 1 |
 
 **Review process.** Each revision is reviewed by a model other than the one
 drafting it (Codex), working from the committed document rather than the
@@ -165,8 +166,10 @@ Phase 2, still blocked on a credential).
   from the device (common: the phone app uploads hours after the meeting) or
   one whose download failed while later ones succeeded.
 - FR1a. **Overlapping discovery.** Each run lists a window that reaches back a
-  configurable period (default 14 days) before the newest known recording, plus
-  any ids still in a non-final state. Every id seen is upserted into the ledger
+  configurable period (default 14 days) before the newest recording seen by a
+  **completed** listing, plus any ids still in a non-final state. A listing that
+  stops partway (it runs newest-first, saving as it goes) does not advance that
+  base; its range is resumed by the next ordinary run. Every id seen is upserted into the ledger
   before any download starts, so a crash cannot lose knowledge of a recording.
 - FR1b. **Readiness states, tracked separately** for audio and for Plaud's
   derived data: `discovered → audio_pending → audio_ok | audio_failed` for audio,

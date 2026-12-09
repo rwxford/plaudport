@@ -57,23 +57,32 @@ export async function downloadToPart(url: string, partPath: string, opts: Downlo
     const hash = createHash("sha256");
     let bytes = 0;
     const out = createWriteStream(partPath, { flags: "w", mode: 0o600 });
-    const done = new Promise<void>((resolve, reject) => {
-      out.on("finish", resolve);
-      out.on("error", reject);
-    });
+    // A write error (disk full, permissions) can arrive while we wait for
+    // `drain`, which then never fires. Capture it once and make every wait
+    // observe it, so it becomes a DownloadError instead of a hang or an
+    // unhandled rejection (private review of 95fcf41, finding 3).
+    let writeError: Error | null = null;
+    const failed = new Promise<never>((_, reject) => out.once("error", (e) => reject((writeError = e))));
+    failed.catch(() => {}); // observed below; never unhandled
+    const done = new Promise<void>((resolve) => out.once("finish", () => resolve()));
+    const settle = <T>(p: Promise<T>) => Promise.race([p, failed]);
     try {
       for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+        if (writeError) break;
         bump();
         hash.update(chunk);
         bytes += chunk.length;
-        if (!out.write(chunk)) await new Promise<void>((r) => out.once("drain", () => r()));
+        if (!out.write(chunk)) await settle(new Promise<void>((r) => out.once("drain", () => r())));
       }
-    } catch {
+      if (writeError) throw writeError;
+      out.end();
+      await settle(done);
+    } catch (e) {
       out.destroy();
+      if (writeError) throw new DownloadError("disk_write");
+      if (e instanceof DownloadError) throw e;
       throw new DownloadError(ac.signal.aborted ? "timeout" : "stream");
     }
-    out.end();
-    await done;
     if (Number.isFinite(expected) && expected !== bytes) throw new DownloadError("length_mismatch");
     if (bytes === 0) throw new DownloadError("empty");
     return { bytes, sha256: hash.digest("hex") };
