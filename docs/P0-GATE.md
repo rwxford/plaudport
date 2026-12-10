@@ -10,7 +10,7 @@ never recording ids, titles or transcript text. A check not yet run is
 
 | # | Check | Class | Status | Evidence |
 |---|---|---|---|---|
-| G1 | `pull --all --dry-run` lists the whole library; total = Plaud web count | b | **open — counts disagree** (2026-12-09, owner): investigating | listed: 1,100 over 12 pages (11 full + 1 empty) · web "My files → Recordings": 1,001 · all 1,100 have a 2026 `start_at` — correct: the owner started using Plaud in May 2026 (the plan's F4 "library since mid-2025" was wrong) · new 4.0 fields `is_team_file`, `contributed_at` — team-file count pending the next census |
+| G1 | `pull --all --dry-run` lists the whole library; total = Plaud web count | b | **open — counts disagree** (2026-12-09, owner): investigating | listed: 1,100 over 12 pages (11 full + 1 empty) · web "My files → Recordings": 1,001 · all 1,100 have a 2026 `start_at` — correct: the owner started using Plaud in May 2026 (the plan's F4 "library since mid-2025" was wrong) · new 4.0 fields `is_team_file`, `contributed_at`. Census 2026-12-09 (later, after new recordings): 1,116 listed and distinct, `is_team_file` true on **0** — so Team Files do **not** explain the gap; months 2026-05…12; 812.5 h recorded. Next suspect: recordings in Trash (owner to check) |
 | G1a | Same via the local `@plaud-ai/mcp` process confirms filtered paging (F2) | b | **distinctness: pass** (2026-12-09, owner) | 1,100 distinct ids, 0 duplicates across 12 pages (0.3.14, legacy route) |
 | G1c | Real `pull --all`; `audio_ok` count = listed (minus audio-less); `report --verify-audio 20` all match | b (+a) | **(a) pass** on the fake (`pull.test.ts`, demo step 7) · **(b) pending** — owner | audio_ok: — / listed: — · sample: —/— |
 | G2 | Dense day (≥ 10): `pull --since D --until D --dry-run` = web count for D | b | **pending** — owner picks D | listed: — · web: — |
@@ -52,7 +52,9 @@ the owner question in PR #12.
   before re-checks fetched only pending artifacts). Archive size for the 8:
   248 MB (~31 MB per recording) — a whole-library backfill (~1,100) likely
   exceeds the 12.9 GB free on the owner's Mac; `--dry-run` now estimates it
-  from recorded hours.
+  from recorded hours: **~44.5 GB** for the remaining 807.8 h (measured
+  ~55 MB per recorded hour). G1c (full backfill) is blocked on storage — owner
+  decision.
 - **Rate limits (R3).** `report` prints requests and 429s for the last run.
 
 ## Pending by design (class c)
