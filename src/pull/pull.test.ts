@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parsePipelineSettings, type PipelineConfig } from "../config.js";
@@ -175,7 +175,7 @@ test("a manifest committed but missing from the ledger is ADOPTED, never re-init
   const h = harness({ recordings: [r] });
   await h.pull({ since: "2026-11-01" });
   const before = h.manifest(r.id);
-  assert.equal(before.manifest.current.rev, "rev-0002");
+  assert.equal(before.manifest.current.rev, "rev-0003");
   // Lose the ledger entirely (crash after manifest commit, before the UPSERT).
   const l = new Ledger(ledgerPath(h.root));
   l.remove(r.id);
@@ -183,8 +183,8 @@ test("a manifest committed but missing from the ledger is ADOPTED, never re-init
   await h.pull({ since: "2026-11-01" }, new Date(T.getTime() + 3600_000));
   const after = h.manifest(r.id);
   assert.equal(after.manifest.firstSeenAt, before.manifest.firstSeenAt, "not re-initialized");
-  assert.equal(after.manifest.current.rev, "rev-0003", "the later note revision was added on top, nothing overwritten");
-  assert.ok(after.manifest.history.some((e) => e.rev === "rev-0002"));
+  assert.equal(after.manifest.current.rev, "rev-0004", "the later note revision was added on top, nothing overwritten");
+  assert.ok(after.manifest.history.some((e) => e.rev === "rev-0003"));
 });
 
 test("staggered artifacts are each collected, each adding a revision (C2)", async () => {
@@ -203,7 +203,7 @@ test("staggered artifacts are each collected, each adding a revision (C2)", asyn
   await h.pull({}, new Date(T.getTime() + 3600_000));
   for (const r of [a, b]) {
     const m = h.manifest(r.id);
-    assert.equal(m.manifest.current.rev, "rev-0003");
+    assert.equal(m.manifest.current.rev, "rev-0004");
     assert.ok(m.rev.artifacts["plaud/transcript.json"] && m.rev.artifacts["plaud/note.json"], "both carried in the latest revision");
     assert.equal(h.row(r.id).row?.text_bundle_state, "plaud_text_pending", "polish/outline still pending until age-out");
   }
@@ -336,8 +336,8 @@ test("[review 2] after a revision fallback, artifacts only the bad revision held
   const h = harness({ recordings: [r] });
   await h.pull({ since: "2026-11-01" });
   const m1 = h.manifest(r.id);
-  assert.equal(m1.manifest.current.rev, "rev-0002");
-  writeFile(join(m1.dir, "rev-0002", "plaud", "transcript.json"), "tampered");
+  assert.equal(m1.manifest.current.rev, "rev-0003");
+  writeFile(join(m1.dir, "rev-0003", "plaud", "transcript.json"), "tampered");
   await h.pull({}, new Date(T.getTime() + 3600_000));
   const m2 = h.manifest(r.id);
   assert.equal(m2.fellBack, false);
@@ -557,4 +557,86 @@ test("--dry-run estimates disk for the rest from the archive's measured bytes pe
   assert.equal(dry.report.census?.newDurationMs, 2 * 3_600_000);
   assert.equal(dry.report.census?.estimatedNewAudioBytes, 2 * bytes);
   assert.ok(h.lines.some((l) => /disk estimate for the rest: ~/.test(l)));
+});
+
+// --- private re-review of 26b65cb -------------------------------------------------------
+
+test("[re-review F4] the disk estimate counts indexed recordings whose audio is still pending or failed", async () => {
+  const recs = [1, 2, 3].map((n) => fakeRecording(n, `2026-11-0${n}T09:00:00`, { duration: 3_600_000, audioFailures: n === 1 ? 0 : 1 }));
+  const h = harness({ recordings: recs });
+  await h.pull({ since: "2026-11-01" }); // all 3 indexed; 2 downloads fail
+  const bytes = h.row(recs[0]!.id).row!.audio_bytes!;
+  const dry = await h.pull({ all: true, dryRun: true }, new Date(T.getTime() + 60_000));
+  assert.equal(dry.report.newIds, 0, "nothing is new to the index");
+  assert.equal(dry.report.census?.newDurationMs, 2 * 3_600_000, "but two hours of audio are still missing");
+  assert.equal(dry.report.census?.estimatedNewAudioBytes, 2 * bytes);
+});
+
+test("[re-review F1] an ordinary pull never deletes or re-initializes an established recording whose manifest is missing", async () => {
+  const r = fakeRecording(1, "2026-11-04T09:00:00");
+  const h = harness({ recordings: [r] });
+  await h.pull({ since: "2026-11-01" });
+  const { dir } = h.manifest(r.id);
+  rmSync(join(dir, "manifest.json"));
+  const before = readdirSync(dir).sort();
+  const { report } = await h.pull({ since: "2026-11-01" }, new Date(T.getTime() + 3600_000));
+  assert.equal(report.sweep.orphaned, 1);
+  assert.deepEqual(readdirSync(dir).sort(), before, "folder untouched, audio kept");
+  assert.equal(h.lines.some((l) => /no manifest\.json/.test(l)), true, "the owner is told");
+});
+
+test("[re-review F3] with a history of 1, a revision written after a fallback keeps the verified one, not the corrupt one", async () => {
+  const r = fakeRecording(1, "2026-11-04T09:00:00", {
+    artifacts: { ...fullArtifacts(), note: { after: 1, items: [{ data_content: "n" }] }, outline: { after: 2, items: [{ o: 1 }] } },
+  });
+  const h = harness({ recordings: [r] }, { revisionHistory: 1 });
+  await h.pull({ since: "2026-11-01" }); // rev-0002: audio + details; rev-0003: transcript, polish, highlights-absent
+  await h.pull({}, new Date(T.getTime() + 3600_000)); // rev-0004: + note
+  const m = h.manifest(r.id);
+  assert.equal(m.manifest.current.rev, "rev-0004");
+  writeFile(join(m.dir, "rev-0004", "plaud", "note.json"), "tampered"); // newest is corrupt
+  await h.pull({}, new Date(T.getTime() + 2 * 3600_000)); // falls back to rev-0003, writes rev-0005
+  const after = h.manifest(r.id);
+  assert.equal(after.fellBack, false);
+  assert.deepEqual(after.manifest.history.map((e) => e.rev), ["rev-0003"], "history holds the VERIFIED predecessor");
+  assert.ok(existsSync(join(after.dir, "rev-0003")), "and cleanup kept it on disk");
+  // Prove the fallback still works: corrupt the new current; rev-0002 must verify.
+  writeFile(join(after.dir, after.manifest.current.rev, "plaud", "transcript.json"), "tampered");
+  const rr = readRecording(after.dir);
+  assert.ok(rr.status === "ok" && rr.rev.rev === "rev-0003");
+});
+
+test("[re-review F6] recording details are saved with the audio and inherited by later text revisions", async () => {
+  const r = fakeRecording(1, "2026-11-04T09:00:00", {
+    artifacts: { ...fullArtifacts(), transcript: { after: 1, items: [{ c: "t" }] } }, // text arrives on a LATER run
+  });
+  const h = harness({ recordings: [r] });
+  await h.pull({ since: "2026-11-01" });
+  const first = h.manifest(r.id);
+  const metaAfterAudio = JSON.parse(readFileSync(join(first.dir, first.rev.rev, "meta.json"), "utf8"));
+  assert.ok(metaAfterAudio.detail, "detail persisted when the audio was committed");
+  assert.equal(metaAfterAudio.detail.presigned_url, undefined, "sanitized");
+  await h.pull({}, new Date(T.getTime() + 3600_000)); // transcript arrives in a run with no audio fetch
+  const later = h.manifest(r.id);
+  const metaLater = JSON.parse(readFileSync(join(later.dir, later.rev.rev, "meta.json"), "utf8"));
+  assert.ok(later.rev.artifacts["plaud/transcript.json"]);
+  assert.deepEqual(metaLater.detail, metaAfterAudio.detail, "inherited, not null");
+});
+
+test("[re-review F2] a failing note does not keep the transcript out of the archive, and never ages out unasked", async () => {
+  const r = fakeRecording(1, "2026-11-04T09:00:00", { noteError: true });
+  const h = harness({ recordings: [r] });
+  const first = await h.pull({ since: "2026-11-01" });
+  assert.equal(first.report.text.errors, 1, "the note failure is counted");
+  assert.equal(h.row(r.id).arts.transcript, "present", "the transcript was saved anyway");
+  assert.ok(h.manifest(r.id).rev.artifacts["plaud/transcript.json"]);
+  assert.equal(h.row(r.id).arts.note, "pending");
+  // Past the deadline the note has never been fetched successfully: it is retried, not declared absent.
+  await h.pull({}, new Date(T.getTime() + 9 * DAY));
+  assert.equal(h.row(r.id).arts.note, "pending");
+  assert.equal(h.row(r.id).arts.highlights, "absent", "artifacts that WERE checked still age out");
+  // When the note recovers, it is collected.
+  h.fake.set({ recordings: [{ ...r, noteError: false }] });
+  await h.pull({}, new Date(T.getTime() + 9 * DAY + 3600_000));
+  assert.equal(h.row(r.id).arts.note, "present");
 });

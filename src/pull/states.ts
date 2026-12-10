@@ -104,7 +104,7 @@ export function applyTextCheck(
   a: Record<Artifact, ArtifactStatus>,
   ev:
     | { pastDeadline: true }
-    | { pastDeadline: false; observed: Partial<Record<Artifact, boolean | "absent">>; presentRev: string | null },
+    | { pastDeadline: false; observed: Partial<Record<Artifact, boolean | "absent" | "error">>; presentRev: string | null },
   now: Date,
 ): Record<Artifact, ArtifactStatus> {
   const at = now.toISOString();
@@ -113,7 +113,11 @@ export function applyTextCheck(
     const cur = a[k];
     if (cur.state !== "pending") continue;
     if (ev.pastDeadline) {
-      out[k] = { state: "absent", lastCheckedAt: cur.lastCheckedAt, presentRev: null };
+      // Only an artifact that was successfully asked for at least once ages
+      // out; one whose every fetch failed stays pending and keeps being retried.
+      if (cur.lastCheckedAt !== null) out[k] = { state: "absent", lastCheckedAt: cur.lastCheckedAt, presentRev: null };
+    } else if (ev.observed[k] === "error") {
+      // A failed fetch is not a check: leave it exactly as it was.
     } else if (ev.observed[k] === "absent") {
       // A final "empty" answer (e.g. a highlights block with no presses).
       out[k] = { state: "absent", lastCheckedAt: at, presentRev: null };
@@ -135,9 +139,9 @@ export function deriveBundle(a: Record<Artifact, ArtifactStatus>): BundleState {
   return "plaud_text_ok";
 }
 
-/** Has any text check ever run for this bundle? */
-export function everChecked(a: Record<Artifact, ArtifactStatus>): boolean {
-  return ARTIFACTS.some((k) => a[k].lastCheckedAt !== null);
+/** Has every still-pending artifact been successfully checked at least once? */
+export function allPendingChecked(a: Record<Artifact, ArtifactStatus>): boolean {
+  return ARTIFACTS.every((k) => a[k].state !== "pending" || a[k].lastCheckedAt !== null);
 }
 
 /**

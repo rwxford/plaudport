@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SimulatedCrash, setFsHook, type FsOp } from "./fsx.js";
@@ -276,4 +276,19 @@ test("a fresh archive root and its missing parents are created durably", () => {
   }
   assert.ok(ops.some((o) => o.op === "fsyncDir" && o.path === base), "the pre-existing ancestor records the new entry");
   assert.deepEqual(spy(() => ensureDirDurable(root)), [], "no-op once it exists");
+});
+
+test("[re-review F7] a directory created concurrently by another first run is accepted, not a crash", () => {
+  const base = tempRoot();
+  const root = join(base, "new-archive");
+  setFsHook((op) => {
+    // The other process wins the race just before our mkdir.
+    if (op.op === "mkdir" && op.path === root && !existsSync(root)) mkdirSync(root);
+  });
+  try {
+    assert.doesNotThrow(() => ensureDirDurable(root));
+  } finally {
+    setFsHook(null);
+  }
+  assert.ok(existsSync(root));
 });

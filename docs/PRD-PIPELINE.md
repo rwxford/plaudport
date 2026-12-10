@@ -1,6 +1,6 @@
 # PRD — Plaud as Capture Device, Everything Else Local ("PlaudPort v2")
 
-**Status:** v12, approved · P0 **implemented; live-account gate pending** (`P0-GATE.md`) · **Owner:** Ross Weatherford (rwxford) ·
+**Status:** v13, approved · P0 **implemented; live-account gate pending** (`P0-GATE.md`) · **Owner:** Ross Weatherford (rwxford) ·
 **Priority:** primary. Supersedes `PRD-SHARE-IMPORT.md` as the main line of work;
 share import and the upload path (`UPLOAD-API.md`) become sub-features of this one.
 
@@ -26,6 +26,7 @@ share import and the upload path (`UPLOAD-API.md`) become sub-features of this o
 | v10 | 2026-11-10 | P0 implementation findings: §4 records the pinned `@plaud-ai/mcp` 0.3.14 facts (sign-in is the package's `login` tool — there is no `login` CLI subcommand; date filters use the MCP process's local timezone; recording data arrives wrapped in a random-named untrusted tag; the package reads `PLAUD_API_BASE` from its environment, so PlaudPort spawns it with a minimal env); FR1b: an explicitly **empty** highlights block resolves `absent` at once; FR1d wording matches the behaviour (defect logged, then archived); FR14 directory is `<id>/` (no title slug); O1 status updated | P0 implementation; see `P0-PLAN.md` §12 |
 | v11 | 2026-12-09 | §4 records Plaud 4.0 facts from the first live runs: presigned audio is served from `prod-plaud-content-storage.s3-accelerate.amazonaws.com` (default allowlist updated); `@plaud-ai/mcp` 0.3.15–0.3.18 add a V2 recording service and call P0's tools legacy; listing items gain `is_team_file` and `contributed_at` | P0 live gate (owner); see `P0-GATE.md` |
 | v12 | 2026-12-09 | FR1a: the overlap window reaches back from the newest recording seen by a **completed** listing, and an unfinished listing's range is resumed by the next ordinary pull (an interrupted newest-first listing must not advance the window past recordings it never reached) | Private review of PR #12 at `95fcf41`, finding 1 |
+| v13 | 2026-12-10 | FR14b: a recording dir without a manifest is an *interrupted initialization* only if it holds nothing but initialization debris; one with audio or later revisions is an **orphaned established recording**, never modified or deleted, reported and not indexed. FR1b: a failed artifact fetch is not a check; each artifact is fetched and saved independently, and an artifact never successfully fetched does not age out | Private re-review of PR #12 at `26b65cb`, findings 1–2 |
 
 **Review process.** Each revision is reviewed by a model other than the one
 drafting it (Codex), working from the committed document rather than the
@@ -183,7 +184,10 @@ Phase 2, still blocked on a credential).
   until it resolves or the bundle ages out (configurable; default 7 days →
   `absent`). An artifact Plaud reports as explicitly **empty** (a highlights
   block with no button presses) resolves `absent` at once rather than waiting
-  out the timeout. Marking the bundle complete on the first artifact to arrive would
+  out the timeout. Each artifact is fetched and saved independently: one
+  failing to fetch never discards the others, and a failed fetch is not a
+  check — an artifact that was never fetched successfully is retried, not aged
+  out. Marking the bundle complete on the first artifact to arrive would
   silently drop the rest, so readiness is never a single per-recording flag.
 - FR1c. **Persistent retries by id.** `audio_failed` and expired-URL cases are
   retried with backoff on subsequent runs, indefinitely, and surfaced in `report`
@@ -366,9 +370,13 @@ Phase 2, still blocked on a credential).
     lock for the next run even though its lock *file* remains. Age is never a
     takeover trigger. (Single-host writes are assumed; advisory locks are not
     relied on across machines.) A recording directory with **no committed
-    manifest** is an *interrupted initialization*, completed or restarted under
-    the lock — distinct from a *corrupt committed* manifest, which falls back to
-    history or is reported corrupt. The `fsync` ordering is the crash-safety
+    manifest** that holds only initialization debris (`rev-0001`, its temp, a
+    manifest temp) is an *interrupted initialization*, completed or restarted
+    under the lock — distinct from a *corrupt committed* manifest, which falls
+    back to history or is reported corrupt. One that holds anything else
+    (audio, later revisions) is an established recording whose manifest was
+    lost, e.g. by a partial restore: it is **never modified or deleted**, only
+    reported and left out of the index until the owner restores its manifest. The `fsync` ordering is the crash-safety
     contract and must cover **each file, each nested artifact directory, the
     revision directory, the recording directory after every rename** (revision
     and manifest), **and each newly-created parent directory up to a

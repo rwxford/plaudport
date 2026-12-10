@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, statSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 /**
@@ -103,7 +103,16 @@ export function mkdirsDurable(target: string, stopAt: string): string[] {
     missing.unshift(cur);
     cur = dirname(cur);
   }
-  for (const d of missing) mkdirOne(d);
+  for (const d of missing) {
+    try {
+      mkdirOne(d);
+    } catch (e) {
+      // Another process created it between our check and mkdir (e.g. two
+      // first runs): accept it, so both reach the archive lock and the loser
+      // reports "archive busy" instead of crashing (private re-review, F7).
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST" || !statSync(d).isDirectory()) throw e;
+    }
+  }
   // Make each new entry durable: fsync the new dir itself, then its parent
   // (which records the entry). Deepest first so the chain is complete upward.
   for (const d of [...missing].reverse()) {

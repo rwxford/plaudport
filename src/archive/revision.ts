@@ -130,9 +130,19 @@ export function commitManifest(recDir: string, m: Manifest): void {
   fsyncDir(recDir);
 }
 
-/** New manifest pointing at `entry`; history trimmed in the same swap. */
-export function withRevision(m: Manifest, entry: RevEntry, historyLimit: number): Manifest {
-  return { ...m, current: entry, history: [m.current, ...m.history].slice(0, historyLimit) };
+/**
+ * New manifest pointing at `entry`; history trimmed in the same swap.
+ *
+ * `base` is the revision the new one was built from. Normally that is
+ * `current`. After a read fell back to an older verified revision, history
+ * starts AT that revision, so the unverifiable newer ones are dropped first
+ * and the verified one survives trimming even with a history of 1 (private
+ * re-review of 26b65cb, finding 3).
+ */
+export function withRevision(m: Manifest, entry: RevEntry, historyLimit: number, base: RevEntry = m.current): Manifest {
+  const chain = [m.current, ...m.history];
+  const from = Math.max(0, chain.findIndex((e) => e.rev === base.rev));
+  return { ...m, current: entry, history: chain.slice(from, from + historyLimit) };
 }
 
 /**
@@ -217,12 +227,24 @@ export function initializeRecording(root: string, input: InitInput): Manifest {
 }
 
 /**
- * A recording dir with no committed manifest is an INTERRUPTED initialization
- * (R3-2), never "corrupt". Complete it from rev-0001/meta.json (no network); if
- * there is no committed meta.json the dir carries no information and is
- * removed, to be re-created when the id is next listed.
+ * What an interrupted initialization can leave in a recording dir, and nothing
+ * else: initialization writes only rev-0001(.tmp) and then the manifest.
  */
-export function completeInterruptedInit(recDir: string): { kind: "completed"; manifest: Manifest } | { kind: "removed" } {
+const INIT_DEBRIS = new Set([revName(1), `${revName(1)}.tmp`, `${MANIFEST}.tmp`]);
+
+/**
+ * A recording dir with no committed manifest. If it holds only what an
+ * interrupted initialization leaves behind, it IS one (R3-2): completed from
+ * rev-0001/meta.json (no network), or removed when even that was never
+ * committed. Anything else (audio, later revisions, other files) is evidence
+ * of an ESTABLISHED recording whose manifest was lost, e.g. by a partial
+ * restore: that dir is never modified or deleted, only reported as `orphaned`
+ * for the owner (private re-review of 26b65cb, finding 1).
+ */
+export function completeInterruptedInit(
+  recDir: string,
+): { kind: "completed"; manifest: Manifest } | { kind: "removed" } | { kind: "orphaned" } {
+  if (readdirSync(recDir).some((name) => !INIT_DEBRIS.has(name))) return { kind: "orphaned" };
   const metaPath = join(recDir, revName(1), META);
   if (existsSync(metaPath)) {
     const raw = readFileSync(metaPath);

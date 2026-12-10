@@ -33,11 +33,15 @@ export interface TranscriptBlock {
    * empty (for highlights, a legitimate final answer). `unavailable`: no such
    * block yet — still pending.
    */
-  status: "items" | "empty" | "unavailable";
+  status: "items" | "empty" | "unavailable" | "error";
+  /** Set when status is "error": the failure class (never content). */
+  errorClass?: string;
 }
 export interface PlaudText {
   transcript: TranscriptBlock[];
   note: unknown[] | null;
+  /** Set when the note was requested and its fetch failed (others are still returned). */
+  noteError?: string;
 }
 
 export interface SourceStats {

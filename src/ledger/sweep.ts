@@ -23,6 +23,8 @@ export interface SweepResult {
   completed: number;
   removed: number;
   corrupt: string[]; // relative dirs — never logged unredacted
+  /** Established recordings whose manifest is missing: preserved, not indexed. */
+  orphaned: string[];
   fellBack: string[];
   cleaned: number;
 }
@@ -35,7 +37,7 @@ export function sweepArchive(
 ): SweepResult {
   lock.assertHeld();
   const now = opts.now ?? new Date();
-  const res: SweepResult = { scanned: 0, rederived: 0, completed: 0, removed: 0, corrupt: [], fellBack: [], cleaned: 0 };
+  const res: SweepResult = { scanned: 0, rederived: 0, completed: 0, removed: 0, corrupt: [], orphaned: [], fellBack: [], cleaned: 0 };
   const seen = new Set<string>();
   for (const rel of listRecordingDirs(root)) {
     res.scanned++;
@@ -45,6 +47,12 @@ export function sweepArchive(
       const r = completeInterruptedInit(dir);
       if (r.kind === "removed") {
         res.removed++;
+        continue;
+      }
+      if (r.kind === "orphaned") {
+        res.orphaned.push(rel);
+        const row = ledger.byDir(rel);
+        if (row) ledger.remove(row.id);
         continue;
       }
       res.completed++;

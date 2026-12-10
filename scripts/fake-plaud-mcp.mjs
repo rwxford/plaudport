@@ -21,6 +21,7 @@
  *     "visibleFromRun": 1,            // late sync: listed only from this server start onward
  *     "audioFailures": 0,             // the first N audio GETs answer 500
  *     "textError": false,             // every transcript/note fetch fails (a non-retryable API error)
+ *     "noteError": false,             // only get_note fails (e.g. linked note content that will not load)
  *     "artifacts": {                  // each appears independently after its own N checks
  *       "transcript": { "after": 0, "items": [...] } | null,   // null = never
  *       "polish":     { "after": 0, "items": [...] } | null,
@@ -224,7 +225,7 @@ server.registerTool("get_note", { inputSchema: { file_id: z.string() } }, async 
   const g = gate("get_note");
   if (g) return g;
   const rec = byId(file_id);
-  if (!rec) return err("Failed to get note: API error: 404 Not Found");
+  if (!rec || rec.textError || rec.noteError) return err("Failed to get note: API error: 404 Not Found");
   const a = ready(rec, "note");
   return text(wrap(JSON.stringify(a ? a.items : [], null, 2)));
 });

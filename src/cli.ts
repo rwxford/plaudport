@@ -75,7 +75,7 @@ export function usage(): string {
     ...lines,
     "",
     "Examples:",
-    "  plaudport doctor --install-mcp && plaudport login && plaudport pull --all",
+    "  plaudport doctor --install-mcp    (then)  plaudport login    (then)  plaudport pull --all",
     '  plaudport import "https://web.plaud.ai/s/pub_xxxx::xxxx"',
     "  plaudport import ~/Downloads/call.mp4 --title \"Acme sync\" --date \"2026-09-20 14:00\"",
     "  plaudport web",

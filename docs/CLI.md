@@ -91,12 +91,23 @@ Plaud produced (transcript, polished transcript, outline, highlights, summary)
 MCP package, which handles sign-in and token refresh; nothing is ever changed
 or deleted in Plaud.
 
+Once, one command at a time: install Plaud's MCP package (it ends by reporting
+"not logged in", which is expected), sign in through Plaud's own page in your
+browser, then check everything is green:
+
 ```bash
-plaudport doctor --install-mcp   # once: pins Plaud's MCP package, then checks everything
-plaudport login                  # once: Plaud's own sign-in opens in your browser
-plaudport doctor                 # all green?
-plaudport pull --all             # FIRST run: backfill the whole library (long — an hour+ for 1,000 recordings)
-plaudport pull                   # every run after: new recordings + anything still pending
+plaudport doctor --install-mcp
+plaudport login
+plaudport doctor
+```
+
+The first run backfills the whole library (long: an hour or more for 1,000
+recordings, and check the disk estimate from `plaudport pull --all --dry-run`
+first). Every run after that fetches new recordings and anything still pending:
+
+```bash
+plaudport pull --all
+plaudport pull
 ```
 
 **The first archive needs `--all` (or `--since 2025-06-01`).** A bare `pull`

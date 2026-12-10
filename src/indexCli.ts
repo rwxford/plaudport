@@ -29,9 +29,10 @@ try {
       (r.completed ? `, ${r.completed} interrupted init(s) completed` : "") +
       (r.removed ? `, ${r.removed} empty dir(s) removed` : "") +
       (r.corrupt.length ? `, ${r.corrupt.length} CORRUPT (excluded)` : "") +
+      (r.orphaned.length ? `, ${r.orphaned.length} with audio/revisions but NO manifest (left untouched, not indexed)` : "") +
       (r.fellBack.length ? `, ${r.fellBack.length} on a previous revision (manifest-mismatch)` : ""),
   );
-  if (r.corrupt.length) process.exitCode = 1;
+  if (r.corrupt.length || r.orphaned.length) process.exitCode = 1;
 } finally {
   ledger.close();
   lock.release();

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { absDir, ledgerPath, MANIFEST } from "../archive/layout.js";
 import { ArchiveLock } from "../archive/lock.js";
-import { commitManifest, initializeRecording, readRecording, withRevision, writeRevision } from "../archive/revision.js";
+import { cleanupRecording, commitManifest, initializeRecording, readRecording, withRevision, writeRevision } from "../archive/revision.js";
 import { nextAudio, applyTextCheck, deriveBundle } from "../pull/states.js";
 import { initInput, tempRoot } from "../testing/fixtures.js";
 import { Ledger } from "./db.js";
@@ -123,6 +123,31 @@ test("sync lag samples are derived from first_seen_at − start_at", () => {
   const row = ledger.db.prepare("SELECT lag_hours FROM sync_lag_samples WHERE id=?").get(ids[0]!) as { lag_hours: number };
   // start 2026-11-01T09:00Z, first seen 2026-11-05T12:00Z = 99 h
   assert.equal(row.lag_hours, 99);
+  ledger.close();
+  lock.release();
+});
+
+test("[re-review F1] a recording with audio and later revisions but a lost manifest is preserved, not deleted", () => {
+  const { root, lock, ledger, now } = fixtureArchive();
+  const inp = initInput(7, now, "2026-11-20T09:00:00Z");
+  let m = initializeRecording(root, inp);
+  const dir = absDir(root, inp.rel);
+  writeFileSync(join(dir, "audio.mp3"), "archived-audio");
+  // Two text revisions with history 1: rev-0001 is pruned by retention.
+  for (const v of [2, 3]) {
+    const e = writeRevision(dir, { "meta.json": `{"v":${v}}`, "plaud/note.json": `["n${v}"]` }, now);
+    m = withRevision(m, e, 1);
+    commitManifest(dir, m);
+    cleanupRecording(dir, m, now);
+  }
+  assert.equal(existsSync(join(dir, "rev-0001")), false, "rev-0001 was pruned");
+  rmSync(join(dir, MANIFEST)); // a partial restore omitted the manifest
+  const before = readdirSync(dir).sort();
+  const s = rebuildIndex(root, ledger, lock, now);
+  assert.deepEqual(s.orphaned, [inp.rel]);
+  assert.deepEqual(readdirSync(dir).sort(), before, "nothing in the folder was touched");
+  assert.equal(readFileSync(join(dir, "audio.mp3"), "utf8"), "archived-audio");
+  assert.equal(ledger.get(inp.facts.id), undefined, "not indexed");
   ledger.close();
   lock.release();
 });

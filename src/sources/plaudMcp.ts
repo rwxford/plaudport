@@ -322,11 +322,28 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
       };
     },
     async text(id, want): Promise<PlaudText> {
+      // Each block and the note is fetched on its own: one failing (e.g. a
+      // note whose linked content will not load) must not discard the others
+      // (private re-review of 26b65cb, finding 2). Auth failures still abort.
+      const errorClassOf = (e: unknown) => (e as { errorClass?: string }).errorClass ?? "text_error";
       const transcript: TranscriptBlock[] = [];
       const blocks = want?.blocks ?? (["transaction", "transaction_polish", "outline", "mark_memo"] as const);
-      for (const b of blocks) transcript.push(await block(id, b));
+      for (const b of blocks) {
+        try {
+          transcript.push(await block(id, b));
+        } catch (e) {
+          if (e instanceof AuthError) throw e;
+          transcript.push({ block: b, items: [], status: "error", errorClass: errorClassOf(e) });
+        }
+      }
       if (want && !want.note) return { transcript, note: null };
-      const noteText = await callTool("get_note", { file_id: id });
+      let noteText: string;
+      try {
+        noteText = await callTool("get_note", { file_id: id });
+      } catch (e) {
+        if (e instanceof AuthError) throw e;
+        return { transcript, note: null, noteError: errorClassOf(e) };
+      }
       const inner = unwrapUntrusted(noteText);
       let note: unknown[] | null = null;
       if (inner !== null) {

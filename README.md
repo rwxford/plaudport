@@ -170,10 +170,19 @@ After updating your project files:
 PlaudPort can now keep a **local archive of your whole Plaud library** — audio
 plus Plaud's transcript and summary — through Plaud's official MCP connection:
 
+Once, to set up (run them one at a time; the first ends by reporting "not
+logged in", which the second fixes):
+
 ```bash
-plaudport doctor --install-mcp && plaudport login   # once
-plaudport pull --all                                 # first time: everything (slow)
-plaudport pull                                       # after that: just what's new
+plaudport doctor --install-mcp
+plaudport login
+```
+
+Then the first archive (everything; slow), and afterwards just what's new:
+
+```bash
+plaudport pull --all
+plaudport pull
 ```
 
 The first archive needs `--all` (or `--since <date>`); a bare `pull` only looks

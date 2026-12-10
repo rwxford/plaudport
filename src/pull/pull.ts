@@ -37,7 +37,7 @@ import {
   initialArtifacts,
   initialAudio,
   nextAudio,
-  everChecked,
+  allPendingChecked,
   pastTextDeadline,
   reconcileManifestWithRevision,
   reopenAbsent,
@@ -93,7 +93,7 @@ export interface DryRunCensus {
   fields: Record<string, number>;
   /** Boolean listing fields → how many items are true / false. */
   flags: Record<string, { true: number; false: number }>;
-  /** Sum of listed recordings' duration, and of those not yet archived. */
+  /** Sum of listed recordings' duration, and of those whose audio is not yet archived. */
   durationMs: number;
   newDurationMs: number;
   /** newDurationMs × the archive's measured bytes per ms; null with no audio yet. */
@@ -112,7 +112,7 @@ export interface PullReport {
   defects: number;
   errors: Record<string, number>;
   source: { requests: number; rateLimited: number; retries: number };
-  sweep: Omit<SweepResult, "corrupt" | "fellBack"> & { corrupt: number; fellBack: number };
+  sweep: Omit<SweepResult, "corrupt" | "fellBack" | "orphaned"> & { corrupt: number; fellBack: number; orphaned: number };
   /** --dry-run only: counts and field names, never ids or values. */
   census?: DryRunCensus;
   /** Audio hosts refused by PLAUD_ALLOWED_HOSTS (hostnames only). */
@@ -179,15 +179,15 @@ function blank(runId: string, kind: "pull" | "reconcile", startedAt: string, dry
     blockedHosts: [],
     errors: {},
     source: { requests: 0, rateLimited: 0, retries: 0 },
-    sweep: { scanned: 0, rederived: 0, completed: 0, removed: 0, corrupt: 0, fellBack: 0, cleaned: 0 },
+    sweep: { scanned: 0, rederived: 0, completed: 0, removed: 0, corrupt: 0, orphaned: 0, fellBack: 0, cleaned: 0 },
     outcome: "ok",
   };
 }
 
 /** Which Plaud artifacts does a text fetch show as present / final-empty? */
-export function observe(t: PlaudText): Partial<Record<Artifact, boolean | "absent">> {
+export function observe(t: PlaudText): Partial<Record<Artifact, boolean | "absent" | "error">> {
   const b = (name: string) => t.transcript.find((x) => x.block === name);
-  const has = (name: string) => (b(name)?.items.length ?? 0) > 0;
+  const has = (name: string): boolean | "error" => (b(name)?.status === "error" ? "error" : (b(name)?.items.length ?? 0) > 0);
   const hl = b("mark_memo");
   // A note counts only with a usable body. Metadata alone, or an entry whose
   // linked content failed to load (`data_content_error`), stays pending so a
@@ -204,8 +204,8 @@ export function observe(t: PlaudText): Partial<Record<Artifact, boolean | "absen
     transcript: has("transaction"),
     polish: has("transaction_polish"),
     outline: has("outline"),
-    highlights: hl?.items.length ? true : hl?.status === "empty" ? "absent" : false,
-    note: noteHas,
+    highlights: hl?.status === "error" ? "error" : hl?.items.length ? true : hl?.status === "empty" ? "absent" : false,
+    note: t.noteError ? "error" : noteHas,
   };
 }
 
@@ -243,6 +243,11 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
           .prepare("SELECT SUM(audio_bytes) b, SUM(duration_ms) d FROM recordings WHERE audio_state='audio_ok' AND duration_ms > 0")
           .get() as { b: number | null; d: number | null })
       : null;
+    // Recordings whose audio is already archived; everything else (new, or
+    // indexed but pending/failed after an interrupted run) still needs disk.
+    const audioOk = new Set(
+      ledger ? (ledger.db.prepare("SELECT id FROM recordings WHERE audio_state='audio_ok'").all() as { id: string }[]).map((x) => x.id) : [],
+    );
     ledger?.close();
     report.run.window = window;
     const source = await deps.openSource();
@@ -262,10 +267,8 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
             continue;
           }
           seen.add(it.id);
-          if (!known.has(it.id)) {
-            report.newIds++;
-            census.newDurationMs += it.durationMs ?? 0;
-          }
+          if (!known.has(it.id)) report.newIds++;
+          if (!audioOk.has(it.id)) census.newDurationMs += it.durationMs ?? 0;
           census.durationMs += it.durationMs ?? 0;
           const y = it.startAt.slice(0, 4);
           census.byYear[y] = (census.byYear[y] ?? 0) + 1;
@@ -304,7 +307,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
       log(`  listing fields: ${Object.entries(c.fields).sort().map(([k, n]) => (n === c.distinct ? k : `${k} (${n})`)).join(", ") || "—"}`);
       for (const [k, f] of Object.entries(c.flags).sort()) log(`  ${k}: true ${f.true} · false ${f.false}`);
       const h = (ms: number) => (ms / 3_600_000).toFixed(1);
-      log(`  recorded time: ${h(c.durationMs)} h listed · ${h(c.newDurationMs)} h not yet archived`);
+      log(`  recorded time: ${h(c.durationMs)} h listed · ${h(c.newDurationMs)} h without archived audio`);
       log(
         c.estimatedNewAudioBytes === null
           ? "  disk estimate: archive some audio first (e.g. one day) to measure size per hour"
@@ -329,7 +332,13 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
   try {
     // --- 0b. startup reconcile --------------------------------------------------
     const sw = sweepArchive(root, ledger, lock, { now: t0 });
-    report.sweep = { ...sw, corrupt: sw.corrupt.length, fellBack: sw.fellBack.length };
+    report.sweep = { ...sw, corrupt: sw.corrupt.length, fellBack: sw.fellBack.length, orphaned: sw.orphaned.length };
+    if (sw.orphaned.length) {
+      log(
+        `warning: ${sw.orphaned.length} recording folder(s) have audio or revisions but no manifest.json (e.g. a partial restore). ` +
+          "They are left untouched and not indexed; restore their manifest.json from backup.",
+      );
+    }
     if (sw.corrupt.length) log(`warning: ${sw.corrupt.length} corrupt recording(s) excluded from the index (see report)`);
     if (sw.fellBack.length) log(`warning: manifest-mismatch on ${sw.fellBack.length} recording(s); using the previous revision`);
 
@@ -380,7 +389,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
           ledger.addDefect(runId, it.id, it.startAt, it.createdAt, t0.toISOString());
         }
         const outcome = discover(root, ledger, it, now());
-        if (outcome === "corrupt") report.corrupt++;
+        if (outcome === "corrupt" || outcome === "orphaned") report.corrupt++;
         else if (outcome === "initialized") {
           report.newIds++;
           newIdList.push(it.id);
@@ -403,12 +412,30 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
       let m = r.manifest;
       if (res.ok) {
         if (res.detail) detailCache.set(row.id, res.detail);
+        const at = now();
         m = {
           ...m,
-          audio: { file: AUDIO, bytes: res.bytes, sha256: res.sha256, fetchedAt: now().toISOString() },
-          states: { ...m.states, audio: nextAudio(m.states.audio, { kind: "download_ok" }, now(), rand()) },
+          audio: { file: AUDIO, bytes: res.bytes, sha256: res.sha256, fetchedAt: at.toISOString() },
+          states: { ...m.states, audio: nextAudio(m.states.audio, { kind: "download_ok" }, at, rand()) },
         };
-        commitAudio(dir, join(dir, `${AUDIO}.part`), m);
+        // Persist get_file's sanitized details with the audio, as a revision
+        // carrying the verified files forward, so later text revisions inherit
+        // them instead of `detail: null` (private re-review of 26b65cb, F6).
+        if (res.detail) {
+          const files: RevisionFiles = readRevisionFiles(dir, r.rev);
+          const prevMeta = readMeta(dir, r.rev);
+          const meta = buildMeta(
+            factsOf(m),
+            m.dir,
+            prevMeta?.listing ?? null,
+            res.detail.rawDetail,
+            { firstSeenAt: m.firstSeenAt, lastSeenAt: m.lastSeenAt, audio: m.states.audio, textPendingSince: m.states.textPendingSince, artifacts: m.states.artifacts },
+            at,
+          );
+          files[META] = JSON.stringify(meta, null, 2) + "\n";
+          m = withRevision(m, writeRevision(dir, files, at), cfg.revisionHistory, r.rev);
+        }
+        commitAudio(dir, join(dir, `${AUDIO}.part`), m); // audio durable before the manifest that records it
         report.audio.ok++;
       } else {
         bump(res.errorClass);
@@ -436,7 +463,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
       if (r.status !== "ok") continue;
       let m = r.manifest;
       const overdue = pastTextDeadline(m.states.textPendingSince, at, cfg.textTimeoutDays);
-      if (overdue && everChecked(m.states.artifacts)) {
+      if (overdue && allPendingChecked(m.states.artifacts)) {
         const arts = applyTextCheck(m.states.artifacts, { pastDeadline: true }, at);
         report.text.agedOut++;
         m = { ...m, states: { ...m.states, artifacts: arts, textBundle: deriveBundle(arts) } };
@@ -465,6 +492,12 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
           continue;
         }
         const seen = observe(t);
+        const failedPieces = [...t.transcript.filter((b) => b.status === "error").map((b) => b.errorClass ?? "text_error"), ...(t.noteError ? [t.noteError] : [])];
+        if (failedPieces.length) {
+          // Some pieces failed; the rest are still saved below.
+          report.text.errors++;
+          for (const c of failedPieces) bump(c);
+        }
         const fresh = ARTIFACTS.filter((a) => m.states.artifacts[a].state === "pending" && seen[a] === true);
         let presentRev: string | null = null;
         if (fresh.length) {
@@ -484,7 +517,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
           files[META] = JSON.stringify(meta, null, 2) + "\n";
           const entry = writeRevision(dir, files, at, nextRevName);
           presentRev = entry.rev;
-          m = withRevision({ ...m, states: { ...m.states, artifacts: arts, textBundle: deriveBundle(arts) } }, entry, cfg.revisionHistory);
+          m = withRevision({ ...m, states: { ...m.states, artifacts: arts, textBundle: deriveBundle(arts) } }, entry, cfg.revisionHistory, r.rev);
           report.text.newlyPresent += fresh.length;
         } else {
           const arts = applyTextCheck(m.states.artifacts, { pastDeadline: false, observed: seen, presentRev }, at);
@@ -584,7 +617,7 @@ function readReconciled(dir: string, at: Date): ReadResult {
 }
 
 /** §6 step 0 for one listed item. */
-function discover(root: string, ledger: Ledger, it: RecordingSummary, at: Date): "initialized" | "adopted" | "corrupt" {
+function discover(root: string, ledger: Ledger, it: RecordingSummary, at: Date): "initialized" | "adopted" | "corrupt" | "orphaned" {
   const row = ledger.get(it.id);
   const rel = row?.dir ?? recordingRelDir(it.id, it.startAt);
   const dir = absDir(root, rel);
@@ -595,6 +628,7 @@ function discover(root: string, ledger: Ledger, it: RecordingSummary, at: Date):
     if (r.status === "no-manifest") {
       const done = completeInterruptedInit(dir); // from meta.json, or removed if empty
       if (done.kind === "removed") return init();
+      if (done.kind === "orphaned") return "orphaned"; // never re-initialize over archived audio
       r = readReconciled(dir, at);
     }
     if (r.status === "corrupt") return "corrupt";
