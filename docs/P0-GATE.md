@@ -67,6 +67,12 @@ the owner question in PR #12.
   minutes later (Recordings + Trash = 1,121). The legacy `list_files` appears
   to include trashed recordings (no trash field in the listing). The owner is
   emptying Trash; the listing after that is the confirming check.
+  **Result (2026-12-10): refuted.** After Trash was emptied the listing was
+  unchanged at 1,117. The gap is exactly **99** both times (1,100 vs 1,001;
+  1,117 vs 1,018) while both grew by 17, so it is a fixed set of recordings
+  outside "My files → Recordings". Leading hypothesis: recordings uploaded
+  by PlaudPort's v1 share/Gong import, filed elsewhere by Plaud 4.0. Owner to
+  check what else My files holds.
 - **FR3 live:** highlights (`mark_memo`) present on 6 of 151 recordings.
 
 ## Pending by design (class c)
