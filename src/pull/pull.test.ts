@@ -607,9 +607,9 @@ test("[re-review F3] with a history of 1, a revision written after a fallback ke
 });
 
 test("[re-review F6] recording details are saved with the audio and inherited by later text revisions", async () => {
-  const r = fakeRecording(1, "2026-11-04T09:00:00", {
-    artifacts: { ...fullArtifacts(), transcript: { after: 1, items: [{ c: "t" }] } }, // text arrives on a LATER run
-  });
+  // NO text in the first run (every artifact appears only on the second check),
+  // so nothing but the audio step can persist the details in run 1.
+  const r = fakeRecording(1, "2026-11-04T09:00:00", { artifacts: fullArtifacts(1) });
   const h = harness({ recordings: [r] });
   await h.pull({ since: "2026-11-01" });
   const first = h.manifest(r.id);
