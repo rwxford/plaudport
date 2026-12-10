@@ -12,9 +12,9 @@ never recording ids, titles or transcript text. A check not yet run is
 |---|---|---|---|---|
 | G1 | `pull --all --dry-run` lists the whole library; total = Plaud web count | b | **open — counts disagree** (2026-12-09, owner): investigating | listed: 1,100 over 12 pages (11 full + 1 empty) · web "My files → Recordings": 1,001 · all 1,100 have a 2026 `start_at` — correct: the owner started using Plaud in May 2026 (the plan's F4 "library since mid-2025" was wrong) · new 4.0 fields `is_team_file`, `contributed_at`. Census 2026-12-09 (later, after new recordings): 1,116 listed and distinct, `is_team_file` true on **0** — so Team Files do **not** explain the gap; months 2026-05…12; 812.5 h recorded. Next suspect: recordings in Trash (owner to check) |
 | G1a | Same via the local `@plaud-ai/mcp` process confirms filtered paging (F2) | b | **distinctness: pass** (2026-12-09, owner) | 1,100 distinct ids, 0 duplicates across 12 pages (0.3.14, legacy route) |
-| G1c | Real `pull --all`; `audio_ok` count = listed (minus audio-less); `report --verify-audio 20` all match | b (+a) | **(a) pass** on the fake (`pull.test.ts`, demo step 7) · **(b) pending** — owner | audio_ok: — / listed: — · sample: —/— |
+| G1c | Real `pull --all`; `audio_ok` count = listed (minus audio-less); `report --verify-audio 20` all match | b (+a) | **(a) pass** on the fake · **(b) partial pass** (2026-12-10, owner): range 2026-11-15 → present only (storage; see below) · full library **pending** storage | 151 listed / **151 audio_ok**, 0 failed · sample re-hash **20/20** · 2.8 GB for 151 (~19 MB each) |
 | G2 | Dense day (≥ 10): `pull --since D --until D --dry-run` = web count for D | b | **pending** — owner picks D | listed: — · web: — |
-| G3 | Expired URL. (a) `PLAUDPORT_DEBUG_URL_AGE_HOURS=25` → refresh, attempts 0; (b) a real URL kept past 24 h → storage refuses it (403) → a refreshed URL downloads the archived bytes | a + b | **(a) pass** (`pull.test.ts`: forced age and a real 403 from the fake; the helper itself: `gate/g3b.test.ts`) · **(b) pending** — owner: `plaudport gate g3b start` after the first pull, `plaudport gate g3b finish` ≥ 24 h later | (b): paste the `finish` output — refused (HTTP —), refreshed download yes/no, sha256 matches yes/no |
+| G3 | Expired URL. (a) `PLAUDPORT_DEBUG_URL_AGE_HOURS=25` → refresh, attempts 0; (b) a real URL kept past 24 h → storage refuses it (403) → a refreshed URL downloads the archived bytes | a + b | **(a) pass** (`pull.test.ts`: forced age and a real 403 from the fake; the helper itself: `gate/g3b.test.ts`) · **(b) started** 2026-12-10T03:40Z (owner) — `gate g3b finish` due after 2026-12-11T03:40Z | (b): paste the `finish` output — refused (HTTP —), refreshed download yes/no, sha256 matches yes/no |
 | G4 | Transcript-less recording lands `plaud_text_pending`, later resolves | b | **(a) pass** on the fake · **(b) pending** — owner, two runs ≥ 10 min apart | before: — · after: — |
 | G5 | Late-synced recording (device offline a day) discovered by the overlap window | b | **(a) pass** on the fake · **(b) pending** — owner, needs one day | created − start: — h (from `report --lag`) |
 | G6 | `pull --reconcile` reports 0 defects after G1 | b | **(a) pass** on the fake · **(b) pending** — owner | defects: — |
@@ -59,6 +59,15 @@ the owner question in PR #12.
   recordings before that stay in Plaud. G1c is therefore run on the
   2026-11-15 → present range and recorded as **partial**; the full-library backfill stays pending until storage exists.
 - **Rate limits (R3).** `report` prints requests and 429s for the last run.
+  *2026-12-10 (owner, 11-15 → present, 151 recordings):* **1,001 requests, 105
+  rate-limited (429)**, all absorbed by backoff (0 failures). Plaud's limit is
+  tighter than the 250 ms spacing; keep measuring before changing it (§13).
+- **G1 gap — Trash (2026-12-10, owner via Claude in Chrome):** Trash held
+  **103** items while Recordings showed **1,018**; the listing showed **1,117**
+  minutes later (Recordings + Trash = 1,121). The legacy `list_files` appears
+  to include trashed recordings (no trash field in the listing). The owner is
+  emptying Trash; the listing after that is the confirming check.
+- **FR3 live:** highlights (`mark_memo`) present on 6 of 151 recordings.
 
 ## Pending by design (class c)
 
