@@ -10,7 +10,7 @@ never recording ids, titles or transcript text. A check not yet run is
 
 | # | Check | Class | Status | Evidence |
 |---|---|---|---|---|
-| G1 | `pull --all --dry-run` lists the whole library; total = Plaud web count | b | **open — counts disagree** (2026-12-09, owner): investigating | listed: 1,100 over 12 pages (11 full + 1 empty) · web "My files → Recordings": 1,001 · all 1,100 have a 2026 `start_at` — correct: the owner started using Plaud in May 2026 (the plan's F4 "library since mid-2025" was wrong) · new 4.0 fields `is_team_file`, `contributed_at`. Census 2026-12-09 (later, after new recordings): 1,116 listed and distinct, `is_team_file` true on **0** — so Team Files do **not** explain the gap; months 2026-05…12; 812.5 h recorded. Next suspect: recordings in Trash (owner to check) |
+| G1 | `pull --all --dry-run` lists the whole library; total = Plaud web count | b | **pass** (2026-12-10, owner) | listed **1,117** (12 pages, 0 duplicates) vs **1,118** = the sum of the counts Plaud shows on all 20 folders under My files, read minutes apart. The earlier "gap" (1,100 vs 1,001; 1,117 vs 1,018) compared against the Recordings folder alone; the other 19 folders hold the rest. Residual 1 = likely Plaud's built-in sample recording or a sync between the two counts. Trash (emptied) and Team Files (0) ruled out on the way. The listing carries no folder field, so the archive does not mirror folders (question for a later milestone). |
 | G1a | Same via the local `@plaud-ai/mcp` process confirms filtered paging (F2) | b | **distinctness: pass** (2026-12-09, owner) | 1,100 distinct ids, 0 duplicates across 12 pages (0.3.14, legacy route) |
 | G1c | Real `pull --all`; `audio_ok` count = listed (minus audio-less); `report --verify-audio 20` all match | b (+a) | **(a) pass** on the fake · **(b) partial pass** (2026-12-10, owner): range 2026-11-15 → present only (storage; see below) · full library **pending** storage | 151 listed / **151 audio_ok**, 0 failed · sample re-hash **20/20** · 2.8 GB for 151 (~19 MB each) |
 | G2 | Dense day (≥ 10): `pull --since D --until D --dry-run` = web count for D | b | **pending** — owner picks D | listed: — · web: — |
@@ -72,7 +72,8 @@ the owner question in PR #12.
   1,117 vs 1,018) while both grew by 17, so it is a fixed set of recordings
   outside "My files → Recordings". Leading hypothesis: recordings uploaded
   by PlaudPort's v1 share/Gong import, filed elsewhere by Plaud 4.0. Owner to
-  check what else My files holds.
+  check what else My files holds. **Resolved:** the other 19 folders under
+  My files hold the 99 (sum of all folders 1,118 vs 1,117 listed); see G1.
 - **FR3 live:** highlights (`mark_memo`) present on 6 of 151 recordings.
 
 ## Pending by design (class c)

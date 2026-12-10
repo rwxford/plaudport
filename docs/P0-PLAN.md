@@ -528,6 +528,10 @@ calibration (class c, §7); restore verification (FR14d, P5).
 - **Q1 (for P3).** Migrate v1 `data/shares/` and `data/imports/` into the new
   tree? Those recordings have no Plaud id of their own (share imports do have
   the uploaded `of_` id); defer.
+- **Q3 (later; found in the live gate).** Plaud 4.0 has folders; the legacy
+  listing carries no folder field, so the archive does not mirror the owner's
+  folders. Capture folder membership (via the 4.0 `list_folder`/`get_node`
+  tools) if the owner wants it, e.g. for publishing or search.
 - **Q2 (for P1).** The transcript pager returns utterances with speaker labels
   from Plaud; P1's normalized transcript must keep Plaud's labels as
   `plaud/` provenance only, never as identity (FR8a).
