@@ -628,3 +628,13 @@ fix (F5 is documentation):
 | CR-15 | **[P2]** `doctor --install-mcp && login` never reaches `login` on a fresh install (doctor exits 1 while signed out). | README, `docs/CLI.md` and `plaudport help` give the steps one per line; pasteable blocks no longer carry inline `#` comments (zsh passes them as arguments). |
 | CR-16 | **[P2]** `get_file` details stayed in memory unless text arrived in the same run, so later revisions inherited `detail: null`. | A successful audio download writes a revision whose `meta.json` carries the sanitized details (files carried forward), before the manifest swap that records the audio. One more revision per recording; P0-D5 unchanged in spirit (revisions accrete as facts arrive). |
 | CR-17 | **[P2]** Two first runs racing to create the archive dir: the loser crashed with `EEXIST` before reaching the lock. | `mkdirsDurable` accepts a directory created concurrently, so both reach the lock and the loser exits 3 ("archive busy"). |
+
+### Codex review of `3a7406e`, and the owner's compare-only request
+
+| # | Finding | Fix |
+|---|---|---|
+| CR-18 | **[P1]** A successful `get_note` whose entries carry `data_content_error` (linked body failed to load) was treated as a check, so the note could age out without ever being fetched. | The adapter reports it as a failed note fetch (`noteError: note_content_error`): retried, never a check, never ages out unasked. Test: pending past the deadline, archived once it loads. |
+| CR-19 | **[P1]** An artifact that cannot be read (e.g. `EISDIR`) threw out of verification instead of falling back. | Unreadable = fails verification; the reader tries the next retained revision. Test: current artifact replaced by a directory → fallback, the pull continues and re-fetches. |
+| CR-20 | **[P2]** `--reconcile --until` (or `--since`) could produce a clean result for a bounded window. | `--reconcile` always lists the whole library (`computeWindow` ignores bounds); `--until` is refused, `--since` is refused unless `--compare-only`, where it only scopes the check and the run is labelled **bounded**. |
+| CR-21 | **[P2]** G1 was recorded as passed with one recording unexplained. | `P0-GATE.md`: G1 is a **provisional** pass until the residual 1 is explained or the criterion is revised. |
+| owner | `--reconcile` would download every pre-11-15 recording on a storage-limited Mac. | `pull --reconcile --compare-only [--since D]`: lists everything, writes nothing (no archive writes, no defect rows), reports missing total, by month, within scope, and archived-but-no-longer-listed; exit 2 when anything in scope is missing. |

@@ -354,6 +354,13 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
           note = inner.trim() ? [inner] : null;
         }
       }
+      // The package reports a note whose linked body failed to load as a
+      // SUCCESSFUL response carrying `data_content_error`. That is a failed
+      // fetch, not an answer: retry the whole note later, never count it as a
+      // check (Codex review of 3a7406e, finding 1).
+      if (note?.some((n) => n !== null && typeof n === "object" && "data_content_error" in (n as object))) {
+        return { transcript, note: null, noteError: "note_content_error" };
+      }
       return { transcript, note };
     },
     async health() {

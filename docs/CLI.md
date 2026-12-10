@@ -123,6 +123,8 @@ and summary are collected whenever they appear, each as a new revision.
 |---|---|
 | `plaudport pull --since 2026-10-15 --until 2026-10-15 --dry-run` | Count one day's recordings without writing anything (compare with the Plaud app) |
 | `plaudport pull --reconcile` | List the whole library; anything missing from the archive is reported as a **discovery defect** (exit code 2) and then archived |
+| `plaudport pull --reconcile --compare-only` | Same comparison, but **writes nothing**: reports what is missing (and by month) without downloading it. Exit 2 if anything is missing |
+| `plaudport pull --reconcile --compare-only --since 2026-11-15` | Compare, counting only recordings on or after that date as missing (for a partial archive). Reported as a **bounded** check, never as a full-library reconciliation |
 | `plaudport pull --recheck-text --all` | Ask Plaud again for transcripts/summaries that timed out (e.g. after minutes refresh) |
 | `plaudport report --lag` | Archive state, failing downloads, and how late recordings sync (to tune the overlap window) |
 | `plaudport report --verify-audio 20` | Re-hash a random sample of archived audio against the recorded sha256 |

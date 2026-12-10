@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parsePipelineSettings, type PipelineConfig } from "../config.js";
@@ -639,4 +639,84 @@ test("[re-review F2] a failing note does not keep the transcript out of the arch
   h.fake.set({ recordings: [{ ...r, noteError: false }] });
   await h.pull({}, new Date(T.getTime() + 9 * DAY + 3600_000));
   assert.equal(h.row(r.id).arts.note, "present");
+});
+
+// --- Codex review of 3a7406e -------------------------------------------------------------
+
+test("[codex 3a7406e #2] an unreadable artifact (EISDIR) falls back to the previous revision and the pull continues", async () => {
+  const r = fakeRecording(1, "2026-11-04T09:00:00", { artifacts: { ...fullArtifacts(), note: { after: 1, items: [{ data_content: "n" }] } } });
+  const h = harness({ recordings: [r] });
+  await h.pull({ since: "2026-11-01" });
+  await h.pull({}, new Date(T.getTime() + 3600_000)); // note arrives in a new revision
+  const m = h.manifest(r.id);
+  const notePath = join(m.dir, m.manifest.current.rev, "plaud", "note.json");
+  rmSync(notePath);
+  mkdirSync(notePath); // a directory where the file should be: readFileSync throws EISDIR
+  const res = await h.pull({}, new Date(T.getTime() + 2 * 3600_000));
+  assert.equal(res.exitCode, EXIT.ok, "the pull did not crash");
+  const after = h.manifest(r.id);
+  assert.equal(after.fellBack, false, "a new verified revision replaced it");
+  assert.ok(after.rev.artifacts["plaud/note.json"], "and the note was fetched again");
+});
+
+test("[codex 3a7406e #1] a note returned with data_content_error stays pending past the deadline and is archived once it loads", async () => {
+  const broken = [{ data_type: "auto_sum_note", data_content: null, data_content_error: "Failed to fetch content from data_link" }];
+  const r = fakeRecording(1, "2026-11-04T09:00:00", { artifacts: { ...fullArtifacts(), note: { items: broken } } });
+  const h = harness({ recordings: [r] });
+  const first = await h.pull({ since: "2026-11-01" });
+  assert.equal(first.report.text.errors, 1, "counted as a failed fetch");
+  assert.equal(h.row(r.id).arts.transcript, "present");
+  assert.equal(h.row(r.id).arts.note, "pending");
+  await h.pull({}, new Date(T.getTime() + 9 * DAY)); // well past the 7-day deadline
+  assert.equal(h.row(r.id).arts.note, "pending", "never aged out: it was never successfully fetched");
+  h.fake.set({ recordings: [{ ...r, artifacts: { ...fullArtifacts(), note: { items: [{ data_type: "auto_sum_note", data_content: "summary" }] } } }] });
+  await h.pull({}, new Date(T.getTime() + 9 * DAY + 3600_000));
+  assert.equal(h.row(r.id).arts.note, "present");
+  const m = h.manifest(r.id);
+  assert.match(readFileSync(join(m.dir, m.rev.rev, "plaud", "note.json"), "utf8"), /summary/);
+});
+
+test("[codex 3a7406e #3] --reconcile can never be bounded into a clean full-library result", async () => {
+  assert.throws(() => parsePullArgs(["--reconcile", "--until", "2026-11-01"]), /whole library/);
+  assert.throws(() => parsePullArgs(["--reconcile", "--since", "2026-11-01"]), /compare-only/);
+  assert.throws(() => parsePullArgs(["--compare-only"]), /only works with --reconcile/);
+  assert.deepEqual(parsePullArgs(["--reconcile", "--compare-only", "--since", "2026-11-15"]), { reconcile: true, compareOnly: true, since: "2026-11-15" });
+  // Programmatic callers are held to the same rule…
+  const old = fakeRecording(1, "2026-10-01T09:00:00");
+  const h = harness({ recordings: [old, fakeRecording(2, "2026-11-04T09:00:00")] });
+  const bounded = await h.pull({ reconcile: true, until: "2026-11-01" });
+  assert.equal(bounded.exitCode, EXIT.error);
+  assert.equal(bounded.report.defects, 0);
+  // …and the window itself is always the whole library.
+  assert.deepEqual(computeWindow({ reconcile: true, until: "2026-11-01", since: "2026-10-15" }, null, 14, T), { from: "1970-01-01", to: "2026-11-06" });
+});
+
+test("--reconcile --compare-only lists everything, writes nothing, and labels a scoped check as bounded", async () => {
+  const older = [1, 2, 3].map((n) => fakeRecording(n, `2026-09-0${n}T09:00:00`));
+  const recent = [4, 5].map((n) => fakeRecording(n, `2026-10-2${n}T09:00:00`));
+  const h = harness({ recordings: [...older, ...recent] });
+  await h.pull({ since: "2026-10-20" }); // the owner archives only recent recordings
+  const archiveDirs = () => readdirSync(join(h.root, "2026")).sort().join(",");
+  const before = { ledger: h.row(recent[0]!.id).row, dirs: archiveDirs() };
+
+  const full = await h.pull({ reconcile: true, compareOnly: true }, new Date(T.getTime() + 3600_000));
+  assert.equal(full.exitCode, EXIT.defects, "full-library: the 3 older ones are missing");
+  assert.equal(full.report.comparison?.fullLibrary, true);
+  assert.equal(full.report.comparison?.missing, 3);
+  assert.deepEqual(full.report.comparison?.missingByMonth, { "2026-09": 3 });
+  assert.ok(h.lines.some((l) => /FULL-LIBRARY reconciliation: 3/.test(l)));
+
+  const scoped = await h.pull({ reconcile: true, compareOnly: true, since: "2026-10-20" }, new Date(T.getTime() + 7200_000));
+  assert.equal(scoped.exitCode, EXIT.ok, "nothing missing in scope");
+  assert.equal(scoped.report.comparison?.fullLibrary, false, "a scoped check never claims the whole library");
+  assert.equal(scoped.report.comparison?.missingInScope, 0);
+  assert.equal(scoped.report.comparison?.missing, 3);
+  assert.ok(h.lines.some((l) => /BOUNDED comparison .* not a full-library reconciliation/.test(l)));
+
+  // Nothing was written: no new recordings, no defect rows.
+  assert.equal(archiveDirs(), before.dirs);
+  const l = new Ledger(ledgerPath(h.root), { readonly: true });
+  assert.equal(l.count(), 2);
+  assert.equal((l.db.prepare("SELECT COUNT(*) n FROM defects").get() as { n: number }).n, 0);
+  l.close();
 });

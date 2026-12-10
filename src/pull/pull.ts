@@ -67,6 +67,12 @@ export interface PullOptions {
   until?: string;
   all?: boolean;
   reconcile?: boolean;
+  /**
+   * With `reconcile`: list the whole library and compare it with the archive,
+   * writing nothing (no archiving, no defect rows). `since` then only SCOPES
+   * which missing recordings count; the run is reported as bounded.
+   */
+  compareOnly?: boolean;
   dryRun?: boolean;
   /** Reopen absent artifacts for these ids, or for every recording. */
   recheckText?: string[] | "all";
@@ -113,6 +119,8 @@ export interface PullReport {
   errors: Record<string, number>;
   source: { requests: number; rateLimited: number; retries: number };
   sweep: Omit<SweepResult, "corrupt" | "fellBack" | "orphaned"> & { corrupt: number; fellBack: number; orphaned: number };
+  /** --reconcile --compare-only: the comparison (counts only). */
+  comparison?: ReconcileComparison;
   /** --dry-run only: counts and field names, never ids or values. */
   census?: DryRunCensus;
   /** Audio hosts refused by PLAUD_ALLOWED_HOSTS (hostnames only). */
@@ -134,9 +142,11 @@ export function computeWindow(
 ): { from: string; to: string } {
   // An explicit --until is an exact inclusive bound (G2 compares one day with
   // the web UI); otherwise one day of slack past today (F6).
-  const to = opts.until ?? addDays(day(now), 1);
+  // A reconciliation is always the whole library, whatever else was passed
+  // (Codex review of 3a7406e, finding 3).
+  const to = opts.reconcile ? addDays(day(now), 1) : opts.until ?? addDays(day(now), 1);
   let from: string;
-  if (opts.all || opts.reconcile) from = EPOCH;
+  if (opts.all || opts.reconcile) from = EPOCH; // --since never narrows a reconcile listing
   else if (opts.since) from = opts.since;
   else if (maxStartAt) from = addDays(day(new Date(maxStartAt)), -overlapDays - 1);
   else from = addDays(day(now), -overlapDays);
@@ -184,6 +194,109 @@ function blank(runId: string, kind: "pull" | "reconcile", startedAt: string, dry
   };
 }
 
+/**
+ * A reconciliation must cover the whole library, so a bound that would make a
+ * clean result mean less than that is refused (Codex review of 3a7406e, F3).
+ * `--since` is allowed only with `--compare-only`, where it scopes the check
+ * and the report says so.
+ */
+export function reconcileOptionError(opts: PullOptions): string | null {
+  if (opts.compareOnly && !opts.reconcile) return "--compare-only only works with --reconcile";
+  if (!opts.reconcile) return null;
+  if (opts.until) return "--reconcile always covers the whole library; --until is not allowed with it";
+  if (opts.since && !opts.compareOnly) {
+    return "--reconcile always covers the whole library; to check only recent recordings use --reconcile --compare-only --since <date>";
+  }
+  if (opts.dryRun && opts.compareOnly) return "--compare-only already writes nothing; drop --dry-run";
+  return null;
+}
+
+export interface ReconcileComparison {
+  /** True only when no scope was given: a clean result covers the whole library. */
+  fullLibrary: boolean;
+  scopeSince: string | null;
+  /** In Plaud, not in the archive: everywhere, then within the scope. */
+  missing: number;
+  missingInScope: number;
+  missingByMonth: Record<string, number>;
+  /** In the archive, no longer listed by Plaud (e.g. deleted there). */
+  archivedNotListed: number;
+}
+
+/**
+ * `pull --reconcile --compare-only [--since D]`: list everything, compare with
+ * the archive, write nothing. For an owner who archives only part of the
+ * library (storage), `--since` scopes which missing recordings count as
+ * defects; the result is labelled bounded and never claims a full-library
+ * reconciliation. Exit 2 when anything in scope is missing.
+ */
+async function runCompare(
+  opts: PullOptions,
+  deps: PullDeps,
+  report: PullReport,
+  now: () => Date,
+  log: (l: string) => void,
+): Promise<{ exitCode: number; report: PullReport }> {
+  const root = deps.cfg.archiveRoot;
+  const ledger = existsSync(ledgerPath(root)) ? new Ledger(ledgerPath(root), { readonly: true }) : null;
+  const archived = ledger?.allIds() ?? new Set<string>();
+  ledger?.close();
+  const window = { from: EPOCH, to: addDays(day(now()), 1) };
+  report.run.window = window;
+  const cmp: ReconcileComparison = {
+    fullLibrary: !opts.since,
+    scopeSince: opts.since ?? null,
+    missing: 0,
+    missingInScope: 0,
+    missingByMonth: {},
+    archivedNotListed: 0,
+  };
+  const listed = new Set<string>();
+  const source = await deps.openSource();
+  try {
+    for (let page = 1; ; page++) {
+      const items = await source.list(window, { page, pageSize: PAGE_SIZE });
+      report.pages++;
+      report.listed += items.length;
+      for (const it of items) {
+        if (listed.has(it.id)) continue;
+        listed.add(it.id);
+        if (archived.has(it.id)) continue;
+        cmp.missing++;
+        const mo = it.startAt.slice(0, 7);
+        cmp.missingByMonth[mo] = (cmp.missingByMonth[mo] ?? 0) + 1;
+        if (!opts.since || it.startAt.slice(0, 10) >= opts.since) cmp.missingInScope++;
+      }
+      if (items.length < PAGE_SIZE) break;
+    }
+    for (const id of archived) if (!listed.has(id)) cmp.archivedNotListed++;
+    report.comparison = cmp;
+    report.defects = cmp.missingInScope;
+  } catch (e) {
+    report.outcome = e instanceof AuthError ? "auth" : "error";
+    report.note = e instanceof AuthError ? e.message : `listing failed (${(e as { errorClass?: string }).errorClass ?? "error"})`;
+  } finally {
+    report.source = source.stats();
+    await source.close();
+  }
+  report.run.finishedAt = now().toISOString();
+  if (report.outcome !== "ok") {
+    log(report.note ?? "compare failed");
+    return { exitCode: report.outcome === "auth" ? EXIT.auth : EXIT.error, report };
+  }
+  const c = cmp;
+  log(`compare only (nothing written): ${listed.size} in Plaud, ${archived.size} in the archive`);
+  log(
+    c.fullLibrary
+      ? `  FULL-LIBRARY reconciliation: ${c.missing} recording(s) in Plaud are missing from the archive`
+      : `  BOUNDED comparison (recordings on/after ${c.scopeSince}) — not a full-library reconciliation: ` +
+          `${c.missingInScope} missing in scope · ${c.missing - c.missingInScope} outside it (not archived by choice)`,
+  );
+  if (c.missing) log(`  missing by month: ${Object.entries(c.missingByMonth).sort().map(([m, n]) => `${m} ${n}`).join(", ")}`);
+  log(`  in the archive but no longer listed by Plaud: ${c.archivedNotListed}`);
+  return { exitCode: c.missingInScope > 0 ? EXIT.defects : EXIT.ok, report };
+}
+
 /** Which Plaud artifacts does a text fetch show as present / final-empty? */
 export function observe(t: PlaudText): Partial<Record<Artifact, boolean | "absent" | "error">> {
   const b = (name: string) => t.transcript.find((x) => x.block === name);
@@ -229,6 +342,14 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
   const runId = `${kind}-${t0.toISOString().replace(/[-:.]/g, "")}-${randomBytes(2).toString("hex")}`;
   const report = blank(runId, kind, t0.toISOString(), !!opts.dryRun);
   const bump = (cls: string) => (report.errors[cls] = (report.errors[cls] ?? 0) + 1);
+  const invalid = reconcileOptionError(opts);
+  if (invalid) {
+    report.outcome = "error";
+    report.note = invalid;
+    log(invalid);
+    return { exitCode: EXIT.error, report };
+  }
+  if (opts.reconcile && opts.compareOnly) return runCompare(opts, deps, report, now, log);
   const defectIds: string[] = [];
   const newIdList: string[] = [];
 

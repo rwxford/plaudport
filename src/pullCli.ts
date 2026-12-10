@@ -1,10 +1,12 @@
 import { config, isAllowedHost, requirePipelineConfig } from "./config.js";
 import { openMcpSource, SetupError } from "./pipelineRuntime.js";
-import { EXIT, runPull, type PullOptions } from "./pull/pull.js";
+import { EXIT, reconcileOptionError, runPull, type PullOptions } from "./pull/pull.js";
 
 /**
- * plaudport pull [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--all] [--reconcile]
- *                [--dry-run] [--recheck-text <id>… | --recheck-text --all]
+ * plaudport pull [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--all] [--dry-run]
+ *                [--recheck-text <id>… | --recheck-text --all]
+ * plaudport pull --reconcile                          full library; archives what is missing (exit 2 if any)
+ * plaudport pull --reconcile --compare-only [--since D]  list + compare only, writes nothing
  *
  * Exit codes: 0 ok · 1 error · 2 discovery defects found (--reconcile) ·
  * 3 archive busy (another run holds the lock) · 4 Plaud login needed.
@@ -27,6 +29,7 @@ export function parsePullArgs(argv: string[]): PullOptions {
       if (o.recheckText !== undefined && Array.isArray(o.recheckText) && o.recheckText.length === 0) o.recheckText = "all";
       else o.all = true;
     } else if (a === "--reconcile") o.reconcile = true;
+    else if (a === "--compare-only") o.compareOnly = true;
     else if (a === "--dry-run") o.dryRun = true;
     else if (a === "--recheck-text") {
       const ids: string[] = [];
@@ -37,11 +40,15 @@ export function parsePullArgs(argv: string[]): PullOptions {
   }
   if (Array.isArray(o.recheckText) && o.recheckText.length === 0) throw new Error("--recheck-text needs recording ids, or --all");
   if (o.since && o.until && o.until < o.since) throw new Error("--until is before --since");
+  const invalid = reconcileOptionError(o);
+  if (invalid) throw new Error(invalid);
   return o;
 }
 
-const USAGE = `Usage: plaudport pull [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--all] [--reconcile] [--dry-run]
+const USAGE = `Usage: plaudport pull [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--all] [--dry-run]
                       [--recheck-text <id>… | --recheck-text --all]
+       plaudport pull --reconcile                                (whole library; archives what is missing)
+       plaudport pull --reconcile --compare-only [--since DATE]  (whole library; compares, writes nothing)
 
 A bare \`pull\` reaches back PLAUDPORT_PULL_OVERLAP_DAYS (default 14) from the newest
 recording already archived. The FIRST archive needs --all (or --since) to backfill.`;

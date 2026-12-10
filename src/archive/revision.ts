@@ -285,7 +285,17 @@ function verifyRev(recDir: string, entry: RevEntry): boolean {
   for (const [rel, hash] of Object.entries(entry.artifacts)) {
     const p = join(recDir, entry.rev, ...rel.split("/"));
     if (!existsSync(p)) return false;
-    if (sha256(readFileSync(p)) !== hash) return false;
+    // An artifact that cannot be read (a directory where a file should be,
+    // EACCES, EIO) fails verification like a hash mismatch, so the reader
+    // falls back to the next retained revision instead of throwing (Codex
+    // review of 3a7406e, finding 2).
+    let data: Buffer;
+    try {
+      data = readFileSync(p);
+    } catch {
+      return false;
+    }
+    if (sha256(data) !== hash) return false;
   }
   return true;
 }
@@ -314,7 +324,11 @@ export function readRecording(recDir: string): ReadResult {
 export function readRevisionFile(recDir: string, entry: RevEntry, rel: string): Buffer | null {
   if (!(rel in entry.artifacts)) return null;
   const p = join(recDir, entry.rev, ...rel.split("/"));
-  return existsSync(p) ? readFileSync(p) : null;
+  try {
+    return readFileSync(p);
+  } catch {
+    return null;
+  }
 }
 
 /** All files of a verified revision, for carrying forward into the next one. */
