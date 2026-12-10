@@ -53,8 +53,11 @@ the owner question in PR #12.
   248 MB (~31 MB per recording) — a whole-library backfill (~1,100) likely
   exceeds the 12.9 GB free on the owner's Mac; `--dry-run` now estimates it
   from recorded hours: **~44.5 GB** for the remaining 807.8 h (measured
-  ~55 MB per recorded hour). G1c (full backfill) is blocked on storage — owner
-  decision.
+  ~55 MB per recorded hour). G1c (full backfill) is blocked on storage. **Owner
+  decision 2026-12-10:** archive from 2026-11-01 for now (no external drive
+  yet); recordings before that stay in Plaud (nothing is deleted there). G1c
+  is therefore run on the 2026-11-01 → present range and recorded as
+  **partial**; the full-library backfill stays pending until storage exists.
 - **Rate limits (R3).** `report` prints requests and 429s for the last run.
 
 ## Pending by design (class c)

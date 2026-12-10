@@ -505,6 +505,8 @@ calibration (class c, §7); restore verification (FR14d, P5).
   `--all` on a 1,000+ library is ~1,000 `get_file` calls plus audio; expect it
   to take an hour or more the first time and say so in the README.
 - **R4. Disk.** ~50 h/month of MP3 at Plaud's bitrate is roughly 2–3 GB/month.
+  *Measured 2026-12-09:* ~55 MB per recorded hour, and the owner records ~115
+  h/month, so ~6 GB/month; the whole library (812 h) is ~45 GB.
   `doctor` prints free space at the archive root.
 - **R5. Timezone edges.** Window arithmetic in UTC with a day of slack each
   side (F6) and the overlap window mean an off-by-one cannot lose a recording,

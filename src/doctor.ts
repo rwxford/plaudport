@@ -92,7 +92,7 @@ export function runDoctor(env: DoctorEnv): { checks: Check[]; ok: boolean } {
   if (free === null) add("Disk space", "warn", "could not read free space at the archive root");
   else {
     const gb = free / 1e9;
-    add("Disk space", gb < 5 ? "warn" : "ok", `${gb.toFixed(1)} GB free (expect ~2–3 GB/month of audio)`);
+    add("Disk space", gb < 5 ? "warn" : "ok", `${gb.toFixed(1)} GB free (audio measured at ~55 MB per recorded hour; \`pull --all --dry-run\` estimates what is left)`);
   }
 
   // Pinned MCP package (P0-D1, W1)
