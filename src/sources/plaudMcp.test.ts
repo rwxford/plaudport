@@ -184,19 +184,23 @@ test("[codex a76bb6a F1] the MCP child gets PlaudPort's host allowlist as its li
   }
 });
 
-test("[codex 6416ec7] a valid UNPAGINATED block body is still accepted as one item", async () => {
-  const r = fakeRecording(1, "2026-11-01T09:00:00Z", {
-    artifacts: { ...fullArtifacts(), outline: { items: [], rawBody: { title: "synthetic outline", topics: [{ t: 0 }] } } },
+for (const body of [
+  { title: "synthetic outline", topics: [{ t: 0 }] },
+  // [codex efb5f5c] an outline that happens to carry `total` is still not a page
+  { title: "Synthetic outline", total: 1, topics: [{ title: "Synthetic topic" }] },
+]) {
+  test(`[codex 6416ec7/efb5f5c] a valid UNPAGINATED block body is accepted as one item (${Object.keys(body).join(",")})`, async () => {
+    const r = fakeRecording(1, "2026-11-01T09:00:00Z", { artifacts: { ...fullArtifacts(), outline: { items: [], rawBody: body } } });
+    const fake = new FakePlaud({ recordings: [r] });
+    const src = await fake.open();
+    try {
+      const t = await src.text(r.id);
+      const outline = t.transcript.find((b) => b.block === "outline")!;
+      assert.equal(outline.status, "items");
+      assert.deepEqual(outline.items, [body]);
+      assert.equal(t.transcript.find((b) => b.block === "transaction")!.status, "items", "paginated blocks unaffected");
+    } finally {
+      await src.close();
+    }
   });
-  const fake = new FakePlaud({ recordings: [r] });
-  const src = await fake.open();
-  try {
-    const t = await src.text(r.id);
-    const outline = t.transcript.find((b) => b.block === "outline")!;
-    assert.equal(outline.status, "items");
-    assert.deepEqual(outline.items, [{ title: "synthetic outline", topics: [{ t: 0 }] }]);
-    assert.equal(t.transcript.find((b) => b.block === "transaction")!.status, "items", "paginated blocks unaffected");
-  } finally {
-    await src.close();
-  }
-});
+}

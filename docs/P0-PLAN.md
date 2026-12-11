@@ -668,3 +668,9 @@ Three findings, all fixed; each regression test fails with its fix reverted:
 | # | Finding | Fix | Regression tests |
 |---|---|---|---|
 | CR-32 | **[P1]** A page-shaped response that failed the loose page schema fell through to the unpaginated parser (e.g. `offset: "0"` saved the whole first page as one item), and a continuation omitting `offset`/`returned`/`total` passed once the item count reached the advertised total. | Any response with page keys (`segments`, `marks`, `next_cursor`, `offset`, `returned`, `total`) must match a strict page schema (integer `offset`/`returned`/`total`, `next_cursor` string or null, exactly one list); otherwise `incomplete_pagination`: artifact pending, others saved. Unpaginated block bodies (no page keys) are still accepted. | `pull.test.ts` "[codex 6416ec7] …offset is the string \"0\"…" and "…repeats segment 1 and omits offset/returned/total…" (each then archived by a valid fetch; both fail without the fix); `plaudMcp.test.ts` "[codex 6416ec7] a valid UNPAGINATED block body…" |
+
+### Codex review of `efb5f5c`
+
+| # | Finding | Fix | Regression test |
+|---|---|---|---|
+| CR-33 | **[P2]** The page classifier treated any body with `total` (or `offset`/`returned`) as a page, so a valid unpaginated outline such as `{"title":…,"total":1,"topics":[…]}` became `incomplete_pagination` and stayed pending. | A first response is a page only by pagination-specific keys: `segments`/`marks`, `next_cursor`, or the pinned package's envelope (`file_id` with `block`). Every continuation is still held to the strict page schema. | `plaudMcp.test.ts` "[codex 6416ec7/efb5f5c] a valid UNPAGINATED block body…" now runs both fixtures, including Codex's outline with `total` (fails without the fix); the strict first-page and continuation tests still pass |

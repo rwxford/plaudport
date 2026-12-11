@@ -157,10 +157,18 @@ const TranscriptPage = z
   .passthrough()
   .refine((p) => (p.segments === undefined) !== (p.marks === undefined), "exactly one of segments / marks");
 
-/** Keys only a page carries: their presence means the strict page schema applies. */
-const PAGE_KEYS = ["segments", "marks", "next_cursor", "offset", "returned", "total"] as const;
+/**
+ * Is a FIRST response a page? Only pagination-specific keys decide it — a page
+ * list (`segments` / `marks`), a `next_cursor`, or the pinned package's page
+ * envelope (`file_id` with `block`). Generic words such as `total`, `offset`
+ * or `returned` can appear in an ordinary unpaginated body (e.g. an outline
+ * with a `total`), so they do not (Codex review of efb5f5c). Continuations
+ * are always held to the strict page schema, whatever keys they carry.
+ */
 function isPageShaped(v: unknown): boolean {
-  return v !== null && typeof v === "object" && !Array.isArray(v) && PAGE_KEYS.some((k) => k in (v as object));
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  const o = v as object;
+  return "segments" in o || "marks" in o || "next_cursor" in o || ("file_id" in o && "block" in o);
 }
 
 function toSummary(item: z.infer<typeof ListItem>): RecordingSummary {
@@ -331,9 +339,9 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
         return done();
       }
       if (Array.isArray(parsed) && !cursor) return { block: name, items, status: "unavailable" }; // empty source_list
-      if (isPageShaped(parsed)) {
+      if (cursor || isPageShaped(parsed)) {
         const page = TranscriptPage.safeParse(parsed);
-        if (!page.success) throw incomplete(); // first page or continuation alike: retry later
+        if (!page.success) throw incomplete(); // an invalid first page or ANY invalid continuation: retry later
         const got = page.data.segments ?? page.data.marks ?? [];
         // Cross-page consistency (Codex review of 7c26e4b, F2): each page must
         // start where the last ended, report what it returned, and keep the
