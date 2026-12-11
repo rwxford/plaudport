@@ -66,6 +66,25 @@ CREATE TABLE IF NOT EXISTS sync_lag_samples (
 
 export const DERIVED_TABLES = ["recordings", "recording_artifacts", "sync_lag_samples"] as const;
 
+/**
+ * How many derived rows differ between two `dumpDerived()` outputs (rows only
+ * in one plus rows only in the other). 0 = the G7 "identical after rebuild"
+ * criterion (FR14c). Counts only; never prints row content.
+ */
+export function diffDerived(a: string, b: string): number {
+  const count = (s: string) => {
+    const m = new Map<string, number>();
+    for (const line of s.split("\n")) m.set(line, (m.get(line) ?? 0) + 1);
+    return m;
+  };
+  const ma = count(a);
+  const mb = count(b);
+  let diff = 0;
+  for (const [k, n] of ma) diff += Math.max(0, n - (mb.get(k) ?? 0));
+  for (const [k, n] of mb) diff += Math.max(0, n - (ma.get(k) ?? 0));
+  return diff;
+}
+
 export interface RecordingRow {
   id: string;
   start_at: string;

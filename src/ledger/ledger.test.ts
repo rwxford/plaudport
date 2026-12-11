@@ -151,3 +151,19 @@ test("[re-review F1] a recording with audio and later revisions but a lost manif
   ledger.close();
   lock.release();
 });
+
+import { diffDerived } from "./db.js";
+
+test("diffDerived: 0 for a faithful rebuild, counts rows that differ otherwise (G7 evidence)", () => {
+  const { root, lock, ledger, now, ids } = fixtureArchive();
+  sweepArchive(root, ledger, lock, { now });
+  const before = ledger.dumpDerived();
+  rebuildIndex(root, ledger, lock, now);
+  assert.equal(diffDerived(before, ledger.dumpDerived()), 0);
+  ledger.db.prepare("UPDATE recordings SET audio_attempts = 99 WHERE id = ?").run(ids[0]!); // a stale/wrong index row
+  const stale = ledger.dumpDerived();
+  rebuildIndex(root, ledger, lock, now);
+  assert.equal(diffDerived(stale, ledger.dumpDerived()), 2, "one row out, its correct version in");
+  ledger.close();
+  lock.release();
+});
