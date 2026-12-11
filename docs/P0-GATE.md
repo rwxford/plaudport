@@ -13,7 +13,7 @@ never recording ids, titles or transcript text. A check not yet run is
 | G1 | `pull --all --dry-run` lists the whole library; total = Plaud web count | b | **provisional pass** (2026-12-10, owner) — 1 recording unexplained; final once explained or the criterion is revised | listed **1,117** (12 pages, 0 duplicates) vs **1,118** = the sum of the counts Plaud shows on all 20 folders under My files, read minutes apart. The earlier "gap" (1,100 vs 1,001; 1,117 vs 1,018) compared against the Recordings folder alone; the other 19 folders hold the rest. **Residual 1 is not yet explained** (candidates: Plaud's built-in sample recording, or a recording synced between the two counts) — to settle it, read the folder counts and run `--all --dry-run` back to back. Trash (emptied) and Team Files (0) ruled out on the way. The listing carries no folder field, so the archive does not mirror folders (question for a later milestone). |
 | G1a | Same via the local `@plaud-ai/mcp` process confirms filtered paging (F2) | b | **distinctness: pass** (2026-12-09, owner) | 1,100 distinct ids, 0 duplicates across 12 pages (0.3.14, legacy route) |
 | G1c | Real `pull --all`; `audio_ok` count = listed (minus audio-less); `report --verify-audio 20` all match | b (+a) | **(a) pass** on the fake · **(b) partial pass** (2026-12-10, owner): range 2026-11-15 → present only (storage; see below) · full library **pending** storage | 151 listed / **151 audio_ok**, 0 failed · sample re-hash **20/20** · 2.8 GB for 151 (~19 MB each) |
-| G2 | Dense day (≥ 10): `pull --since D --until D --dry-run` = web count for D | b | **pending** — owner picks D | listed: — · web: — |
+| G2 | Dense day (≥ 10): `pull --since D --until D --dry-run` = web count for D | b | **pass** (2026-12-11, owner) | D = 2026-12-07: listing **11** (1 page, 0 duplicates, 4.6 h recorded) vs Plaud web **11** across all folders (10 in Recordings, 1 in Personal; owner via Claude in Chrome, read-only), durations totalling 4 h 34 m; no recordings near the day boundary. The owner's first manual count (8) missed three because the web Recordings list is not reliably date-sorted (three Dec 7 items sat at the bottom of its 1,023 rows) and one was in Personal. |
 | G3 | Expired URL. (a) `PLAUDPORT_DEBUG_URL_AGE_HOURS=25` → refresh, attempts 0; (b) a real URL kept past 24 h → storage refuses it (403) → a refreshed URL downloads the archived bytes | a + b | **(a) pass** (`pull.test.ts`: forced age and a real 403 from the fake; the helper itself: `gate/g3b.test.ts`) · **(b) pass** (owner, 2026-12-11) | (b) `gate g3b finish`: kept URL age 24.7 h · expired URL **refused by storage (HTTP 403)** · refreshed URL **downloaded** · sha256 **matches** the archived audio → **G3b PASS** |
 | G4 | Transcript-less recording lands `plaud_text_pending` and later resolves | b | **pass** (2026-12-10 → 12-11, owner) | 2026-12-10 first pull: transcript pending on 16 of 151; 2026-12-11 ordinary pull: pending on **4 of 155** — the others' transcripts were collected on later pulls (text +18 artifacts, 3 bundles resolved that run) |
 | G5 | Late-synced recording (device offline a day) discovered by the overlap window | b | **(a) pass** on the fake · **(b) pending** — owner, needs one day | created − start: — h (from `report --lag`) |
@@ -76,6 +76,11 @@ the owner question in PR #12.
   by PlaudPort's v1 share/Gong import, filed elsewhere by Plaud 4.0. Owner to
   check what else My files holds. **Resolved:** the other 19 folders under
   My files hold the 99 (sum of all folders 1,118 vs 1,117 listed); see G1.
+- **Folder badges are not exact (2026-12-11, owner via Claude in Chrome):** the
+  Personal folder's badge said 34 while it held 35 items (a file directly in
+  the folder was not counted). G1's residual 1 compared the listing with the
+  sum of folder badges, so it may be a badge artefact; not proven, so G1
+  stays provisional.
 - **FR3 live:** highlights (`mark_memo`) present on 6 of 151 recordings.
 
 ## Pending by design (class c)
