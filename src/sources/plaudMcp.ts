@@ -139,17 +139,29 @@ const ListItem = z
   .passthrough();
 const ListResult = z.object({ data: z.array(ListItem) }).passthrough();
 const FileResult = ListItem.extend({ presigned_url: z.string().nullish() });
+/**
+ * One page of a list block as the pinned package sends it. Every field the
+ * consistency checks rely on is REQUIRED and typed: a page-shaped response
+ * that does not match is a failed fetch, never an unpaginated block (Codex
+ * review of 6416ec7).
+ */
 const TranscriptPage = z
   .object({
-    next_cursor: z.string().nullish(),
+    next_cursor: z.string().min(1).nullable(),
     segments: z.array(z.unknown()).optional(),
     marks: z.array(z.unknown()).optional(),
-    // The pinned package reports these on every page of a list block.
-    total: z.number().int().min(0).optional(),
-    offset: z.number().int().min(0).optional(),
-    returned: z.number().int().min(0).optional(),
+    total: z.number().int().min(0),
+    offset: z.number().int().min(0),
+    returned: z.number().int().min(0),
   })
-  .passthrough();
+  .passthrough()
+  .refine((p) => (p.segments === undefined) !== (p.marks === undefined), "exactly one of segments / marks");
+
+/** Keys only a page carries: their presence means the strict page schema applies. */
+const PAGE_KEYS = ["segments", "marks", "next_cursor", "offset", "returned", "total"] as const;
+function isPageShaped(v: unknown): boolean {
+  return v !== null && typeof v === "object" && !Array.isArray(v) && PAGE_KEYS.some((k) => k in (v as object));
+}
 
 function toSummary(item: z.infer<typeof ListItem>): RecordingSummary {
   const createdAt = normalizeTimestamp(item.created_at);
@@ -319,24 +331,22 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
         return done();
       }
       if (Array.isArray(parsed) && !cursor) return { block: name, items, status: "unavailable" }; // empty source_list
-      const page = TranscriptPage.safeParse(parsed);
-      if (page.success && (page.data.segments || page.data.marks)) {
+      if (isPageShaped(parsed)) {
+        const page = TranscriptPage.safeParse(parsed);
+        if (!page.success) throw incomplete(); // first page or continuation alike: retry later
         const got = page.data.segments ?? page.data.marks ?? [];
         // Cross-page consistency (Codex review of 7c26e4b, F2): each page must
         // start where the last ended, report what it returned, and keep the
         // total it first advertised; the last page must reach that total.
         // Anything else is a truncated or shifting transcript: a failed fetch.
         const { total, offset, returned } = page.data;
-        if (offset !== undefined && offset !== items.length) throw incomplete();
-        if (returned !== undefined && returned !== got.length) throw incomplete();
-        if (total !== undefined) {
-          if (advertised === undefined) advertised = total;
-          else if (total !== advertised) throw incomplete();
-        }
+        if (offset !== items.length || returned !== got.length) throw incomplete();
+        if (advertised === undefined) advertised = total;
+        else if (total !== advertised) throw incomplete();
         items.push(...got);
-        if (advertised !== undefined && items.length > advertised) throw incomplete();
-        if (!page.data.next_cursor) {
-          if (advertised !== undefined && items.length !== advertised) throw incomplete();
+        if (items.length > advertised) throw incomplete();
+        if (page.data.next_cursor === null) {
+          if (items.length !== advertised) throw incomplete();
           return done();
         }
         if (page.data.next_cursor === cursor) throw incomplete(); // a cursor that does not advance

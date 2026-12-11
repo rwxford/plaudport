@@ -25,8 +25,10 @@
  *     "noteError": false,             // only get_note fails (e.g. linked note content that will not load)
  *     "paginationBreaks": 0,          // the first N continuation (cursor) requests answer "not available"
  *     "truncatedContinuations": 0,    // the first N continuation requests answer an EMPTY terminal page with a changed total
+ *     "malformedFirstPages": 0,       // the first N first pages carry offset as a STRING ("0")
+ *     "bareContinuations": 0,         // the first N continuations repeat the first segment and omit offset/returned/total
  *     "artifacts": {                  // each appears independently after its own N checks
- *       "transcript": { "after": 0, "items": [...] } | null,   // null = never
+ *       "transcript": { "after": 0, "items": [...] } | null,   // null = never; { "rawBody": … } = unpaginated body
  *       "polish":     { "after": 0, "items": [...] } | null,
  *       "outline":    { "after": 0, "items": [...] } | null,
  *       "highlights": { "after": 0, "items": [] }  | null,     // [] = an empty highlights block
@@ -219,16 +221,29 @@ server.registerTool(
     // Only the first page of a block counts as a "check" of that artifact.
     const a = cursor ? rec.artifacts?.[BLOCK_OF[b]] : ready(rec, BLOCK_OF[b]);
     if (!a) return text(`Block "${b}" not available for this recording. Available blocks: (none).`);
+    if (a.rawBody !== undefined) return text(wrap(JSON.stringify(a.rawBody))); // an unpaginated block body
     if (a.items.length === 0) return text(b === "mark_memo" ? "This recording has a highlights block, but it is empty — no highlight was recorded." : `Block "${b}" has no content for this recording yet.`);
+    if (cursor && (state.bareUsed?.[rec.id] ?? 0) < (rec.bareContinuations ?? 0)) {
+      state.bareUsed = { ...(state.bareUsed ?? {}), [rec.id]: (state.bareUsed?.[rec.id] ?? 0) + 1 };
+      save();
+      const key = b === "mark_memo" ? "marks" : "segments";
+      return text(wrap(JSON.stringify({ file_id, block: b, next_cursor: null, [key]: [a.items[0]] })));
+    }
     const offset = cursor ? JSON.parse(Buffer.from(cursor, "base64url").toString()).o : 0;
     const size = limit ?? 50;
     const page = a.items.slice(offset, offset + size);
     const next = offset + page.length;
     const key = b === "mark_memo" ? "marks" : "segments";
+    let offsetField = offset;
+    if (!cursor && (state.malformedUsed?.[rec.id] ?? 0) < (rec.malformedFirstPages ?? 0)) {
+      state.malformedUsed = { ...(state.malformedUsed ?? {}), [rec.id]: (state.malformedUsed?.[rec.id] ?? 0) + 1 };
+      save();
+      offsetField = String(offset);
+    }
     return text(
       wrap(
         JSON.stringify({
-          file_id, block: b, total: a.items.length, offset, limit: size, returned: page.length,
+          file_id, block: b, total: a.items.length, offset: offsetField, limit: size, returned: page.length,
           next_cursor: next < a.items.length ? Buffer.from(JSON.stringify({ o: next })).toString("base64url") : null,
           [key]: page,
         }),

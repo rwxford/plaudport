@@ -183,3 +183,20 @@ test("[codex a76bb6a F1] the MCP child gets PlaudPort's host allowlist as its li
     else process.env.PLAUD_DATA_LINK_ALLOW_INSECURE = prev.insecure;
   }
 });
+
+test("[codex 6416ec7] a valid UNPAGINATED block body is still accepted as one item", async () => {
+  const r = fakeRecording(1, "2026-11-01T09:00:00Z", {
+    artifacts: { ...fullArtifacts(), outline: { items: [], rawBody: { title: "synthetic outline", topics: [{ t: 0 }] } } },
+  });
+  const fake = new FakePlaud({ recordings: [r] });
+  const src = await fake.open();
+  try {
+    const t = await src.text(r.id);
+    const outline = t.transcript.find((b) => b.block === "outline")!;
+    assert.equal(outline.status, "items");
+    assert.deepEqual(outline.items, [{ title: "synthetic outline", topics: [{ t: 0 }] }]);
+    assert.equal(t.transcript.find((b) => b.block === "transaction")!.status, "items", "paginated blocks unaffected");
+  } finally {
+    await src.close();
+  }
+});

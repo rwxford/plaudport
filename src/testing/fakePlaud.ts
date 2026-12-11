@@ -10,6 +10,8 @@ export const FAKE_SERVER = join(dirname(fileURLToPath(import.meta.url)), "..", "
 export interface FakeArtifact {
   after?: number;
   items: unknown[];
+  /** Served as an unpaginated JSON body instead of pages. */
+  rawBody?: unknown;
 }
 export interface FakeRecording {
   id: string;
@@ -23,6 +25,8 @@ export interface FakeRecording {
   noteError?: boolean;
   paginationBreaks?: number;
   truncatedContinuations?: number;
+  malformedFirstPages?: number;
+  bareContinuations?: number;
   is_team_file?: boolean;
   artifacts?: Partial<Record<"transcript" | "polish" | "outline" | "highlights" | "note", FakeArtifact | null>>;
 }

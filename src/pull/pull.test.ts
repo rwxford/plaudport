@@ -941,3 +941,25 @@ test("[codex 7c26e4b F2] a transcript cut short by an empty terminal page with a
   assert.equal(h.row(r.id).arts.transcript, "present");
   assert.equal(JSON.parse(readFileSync(join(m.dir, m.rev.rev, "plaud", "transcript.json"), "utf8")).length, 1200);
 });
+
+// --- Codex review of 6416ec7 -------------------------------------------------------------
+
+for (const [label, knob, size] of [
+  ["a first page whose offset is the string \"0\" is a failed fetch, not a one-item block", { malformedFirstPages: 1 }, 600],
+  ["a continuation that repeats segment 1 and omits offset/returned/total is a failed fetch", { bareContinuations: 1 }, 501],
+] as const) {
+  test(`[codex 6416ec7] ${label}; a later valid fetch is archived`, async () => {
+    const lines = Array.from({ length: size }, (_, i) => ({ speaker: "S", content: `line ${i}` }));
+    const r = fakeRecording(1, "2026-11-04T09:00:00", { ...knob, artifacts: { ...fullArtifacts(), transcript: { items: lines } } });
+    const h = harness({ recordings: [r] });
+    const first = await h.pull({ since: "2026-11-01" });
+    assert.equal(first.report.errors.incomplete_pagination, 1);
+    assert.equal(h.row(r.id).arts.transcript, "pending", "no transcript archived from an invalid page");
+    assert.equal(h.manifest(r.id).rev.artifacts["plaud/transcript.json"], undefined);
+    assert.equal(h.row(r.id).arts.note, "present", "other successful artifacts are still saved");
+    await h.pull({}, new Date(T.getTime() + 3600_000));
+    const m = h.manifest(r.id);
+    assert.equal(h.row(r.id).arts.transcript, "present");
+    assert.equal(JSON.parse(readFileSync(join(m.dir, m.rev.rev, "plaud", "transcript.json"), "utf8")).length, size);
+  });
+}
