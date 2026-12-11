@@ -150,6 +150,9 @@ test("[codex a76bb6a F1] the MCP child gets PlaudPort's host allowlist as its li
   assert.equal(env.PLAUD_API_BASE, undefined);
   assert.equal(env.PLAUD_TOKEN, undefined);
   assert.throws(() => mcpChildEnv([]), /non-empty/);
+  // [codex 7c26e4b F3] host:port entries arrive as bare hostnames, deduplicated.
+  assert.equal(mcpChildEnv(["notes.example.com:443", "NOTES.example.com", "b.example"]).PLAUD_DATA_LINK_ALLOWED_HOSTS, "notes.example.com,b.example");
+  assert.throws(() => mcpChildEnv([":443", "  "]), /non-empty/, "nothing usable after normalization");
 
   // The production wiring (as `pull` opens it), observed from inside the spawned child.
   const cwd = tempRoot("cwd");
@@ -163,10 +166,10 @@ test("[codex a76bb6a F1] the MCP child gets PlaudPort's host allowlist as its li
   process.env.PLAUD_DATA_LINK_ALLOW_INSECURE = "1";
   process.chdir(cwd);
   try {
-    const src = await openMcpSource(p.ok ? p.config : (null as never), 30_000, ["a.example", "b.example"]);
+    const src = await openMcpSource(p.ok ? p.config : (null as never), 30_000, ["notes.example.com:443", "b.example"]);
     try {
       const who = JSON.parse(await src.callTool("get_current_user", {}));
-      assert.equal(who.dataLinkAllowedHosts, "a.example,b.example");
+      assert.equal(who.dataLinkAllowedHosts, "notes.example.com,b.example", "host:port arrives as a bare hostname");
       assert.equal(who.telemetryDisabled, "1");
       assert.deepEqual(who.leakedPlaudEnv, [], "no API base, credentials or insecure override reach the child");
     } finally {

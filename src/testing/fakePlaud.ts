@@ -22,6 +22,7 @@ export interface FakeRecording {
   textError?: boolean;
   noteError?: boolean;
   paginationBreaks?: number;
+  truncatedContinuations?: number;
   is_team_file?: boolean;
   artifacts?: Partial<Record<"transcript" | "polish" | "outline" | "highlights" | "note", FakeArtifact | null>>;
 }

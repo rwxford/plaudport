@@ -652,3 +652,13 @@ Seven findings, all fixed; each regression test fails with its fix reverted:
 | CR-26 | **[P2]** An orphan whose `start_at` moved across a month could be initialized and downloaded into a second folder. | Ids of orphaned or corrupt folders found by the sweep are quarantined: discovery never initializes them elsewhere. | `pull.test.ts` "[codex a76bb6a F5]" |
 | CR-27 | **[P2]** A source repeating a full page looped compare-only/dry-run indefinitely; discovery could hit its cap and still mark the range complete. | `listPages()` for all three listings: a full page with nothing new is `listing_stalled`, the page cap is `listing_cap`; both throw, so nothing is marked complete and the pending range is resumed by the next ordinary pull. Overlap that progresses is fine. | `pull.test.ts` "[codex a76bb6a F6]" (unit + end to end) |
 | CR-28 | **[P2]** Compare-only `--since` used the UTC date, unlike the MCP's local-day filter. | `localYmd()` (process TZ, shared with the MCP child) for scope and per-month counts. | `pull.test.ts` "[codex a76bb6a F7]" (TZ=Asia/Tokyo) |
+
+### Codex review of `7c26e4b`
+
+Three findings, all fixed; each regression test fails with its fix reverted:
+
+| # | Finding | Fix | Regression test |
+|---|---|---|---|
+| CR-29 | **[P1]** Compare-only counted a parseable manifest as archived even when every retained revision was corrupt. | `scanArchiveMembership` uses the read-only `readRecording` verifier: counted only if `current` or a retained fallback verifies; otherwise reported (`unverifiable`) and missing when listed in scope. Nothing is written. | `pull.test.ts` "[codex 7c26e4b F1]" (fallback verifies → counted; none verifies → missing, exit 2; archive and index byte-for-byte unchanged) |
+| CR-30 | **[P1]** A first page advertising N segments followed by an empty terminal page with a changed total saved a truncated transcript as complete. | Every page's `offset`, `returned` and `total` are checked against what came before; a changed total, a gap, an overshoot or a terminal count short of the advertised total is `incomplete_pagination` (failed fetch, transcript pending, others saved). | `pull.test.ts` "[codex 7c26e4b F2]" (truncated, then a complete fetch archived) |
+| CR-31 | **[P2]** `host:port` allowlist entries reached the child unnormalized; the package matches bare hostnames. | `mcpChildEnv` applies `hostnameOf` (moved to side-effect-free `src/hostname.ts`, re-exported by `config.ts`), deduplicates, and requires a non-empty result. | `plaudMcp.test.ts` "[codex a76bb6a F1]" extended: `notes.example.com:443` arrives as `notes.example.com` through the production `openMcpSource`, credentials/API base/insecure flag still excluded; an all-empty list is refused |

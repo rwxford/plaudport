@@ -885,3 +885,59 @@ test("[codex a76bb6a F7] compare-only --since uses the local day boundary (TZ=As
     else process.env.TZ = prevTz;
   }
 });
+
+// --- Codex review of 7c26e4b -------------------------------------------------------------
+
+test("[codex 7c26e4b F1] compare-only counts a recording only if a retained revision verifies; it changes nothing", async () => {
+  const a = fakeRecording(1, "2026-11-03T09:00:00", { artifacts: { ...fullArtifacts(), note: { after: 1, items: [{ data_content: "n" }] } } });
+  const b = fakeRecording(2, "2026-11-04T09:00:00");
+  const h = harness({ recordings: [a, b] });
+  await h.pull({ since: "2026-11-01" });
+  await h.pull({}, new Date(T.getTime() + 3600_000)); // a gets a newer revision; its older ones are retained
+  const snap = () => {
+    const l = new Ledger(ledgerPath(h.root), { readonly: true });
+    try {
+      const files = (d: string): string[] =>
+        readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(d, e.name)).map((f) => `${e.name}/${f}`) : [`${e.name}:${readFileSync(join(d, e.name)).length}`]));
+      return { rows: l.dumpDerived(), tree: files(join(h.root, "2026")).sort().join("\n") };
+    } finally {
+      l.close();
+    }
+  };
+  // Fallback case: only a's CURRENT revision is corrupt — an older one still verifies.
+  const ma = h.manifest(a.id);
+  writeFile(join(ma.dir, ma.manifest.current.rev, "plaud", "note.json"), "tampered");
+  let before = snap();
+  const r1 = await h.pull({ reconcile: true, compareOnly: true }, new Date(T.getTime() + 7200_000));
+  assert.equal(r1.exitCode, EXIT.ok, "a verified fallback still counts as archived");
+  assert.equal(r1.report.comparison?.missing, 0);
+  assert.deepEqual(snap(), before, "archive and index untouched");
+  // No revision verifies: b is reported and counted as missing.
+  const mb = h.manifest(b.id);
+  for (const e of [mb.manifest.current, ...mb.manifest.history]) writeFile(join(mb.dir, e.rev, "meta.json"), "tampered");
+  before = snap();
+  const r2 = await h.pull({ reconcile: true, compareOnly: true }, new Date(T.getTime() + 9000_000));
+  assert.equal(r2.exitCode, EXIT.defects, "an unverifiable recording is never counted as archived");
+  assert.equal(r2.report.comparison?.missing, 1);
+  assert.equal(r2.report.comparison?.unverifiable, 1);
+  assert.ok(h.lines.some((l) => /1 with no revision that verifies/.test(l)));
+  assert.deepEqual(snap(), before, "archive and index untouched");
+});
+
+test("[codex 7c26e4b F2] a transcript cut short by an empty terminal page with a changed total is not saved; a full fetch is", async () => {
+  const long = Array.from({ length: 1200 }, (_, i) => ({ speaker: "S", content: `line ${i}` })); // pages of 500
+  const r = fakeRecording(1, "2026-11-04T09:00:00", {
+    truncatedContinuations: 1, // page 1 advertises total 1200; page 2 is empty, says total 500, no next_cursor
+    artifacts: { ...fullArtifacts(), transcript: { items: long } },
+  });
+  const h = harness({ recordings: [r] });
+  const first = await h.pull({ since: "2026-11-01" });
+  assert.equal(first.report.errors.incomplete_pagination, 1);
+  assert.equal(h.row(r.id).arts.transcript, "pending", "the truncated 500-line transcript was not saved as complete");
+  assert.equal(h.manifest(r.id).rev.artifacts["plaud/transcript.json"], undefined);
+  assert.equal(h.row(r.id).arts.note, "present", "other artifacts were still saved");
+  await h.pull({}, new Date(T.getTime() + 3600_000));
+  const m = h.manifest(r.id);
+  assert.equal(h.row(r.id).arts.transcript, "present");
+  assert.equal(JSON.parse(readFileSync(join(m.dir, m.rev.rev, "plaud", "transcript.json"), "utf8")).length, 1200);
+});

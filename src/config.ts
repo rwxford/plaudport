@@ -1,4 +1,5 @@
 import { loadEnvFile, unwrapValue } from "./env.js";
+import { hostnameOf } from "./hostname.js";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -147,16 +148,7 @@ if (allowedHosts.length === 0) {
   process.exit(1);
 }
 
-/**
- * Accepts either a hostname or a `host:port` — URL.host carries the port, and an
- * allowlist entry is a hostname, so the port is stripped before comparing.
- */
-export function hostnameOf(host: string): string {
-  const h = host.trim().toLowerCase();
-  if (h.startsWith("[")) return h.slice(0, h.indexOf("]") + 1) || h; // IPv6 literal
-  const colon = h.indexOf(":");
-  return colon === -1 ? h : h.slice(0, colon);
-}
+export { hostnameOf };
 
 export function isAllowedHost(host: string): boolean {
   const h = hostnameOf(host);

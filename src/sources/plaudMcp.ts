@@ -3,6 +3,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { hostnameOf } from "../hostname.js";
 import {
   AuthError,
   SourceError,
@@ -46,8 +47,12 @@ const PASS_ENV = [
  * PLAUD_DATA_LINK_ALLOW_INSECURE is never passed.
  */
 export function mcpChildEnv(allowedHosts: readonly string[], parent: Record<string, string | undefined> = process.env): Record<string, string> {
-  if (!allowedHosts.length) throw new Error("the MCP child needs a non-empty host allowlist");
-  return childEnv(parent, { PLAUD_DATA_LINK_ALLOWED_HOSTS: allowedHosts.map((h) => h.trim().toLowerCase()).filter(Boolean).join(",") });
+  // The package matches BARE hostnames; PlaudPort's list may carry host:port
+  // (e.g. notes.example.com:443). Normalize the same way isAllowedHost does
+  // (Codex review of 7c26e4b, F3), and require something to remain.
+  const hosts = [...new Set(allowedHosts.map(hostnameOf).filter(Boolean))];
+  if (!hosts.length) throw new Error("the MCP child needs a non-empty host allowlist");
+  return childEnv(parent, { PLAUD_DATA_LINK_ALLOWED_HOSTS: hosts.join(",") });
 }
 
 export function childEnv(parent: Record<string, string | undefined> = process.env, extra: Record<string, string> = {}): Record<string, string> {
@@ -135,7 +140,15 @@ const ListItem = z
 const ListResult = z.object({ data: z.array(ListItem) }).passthrough();
 const FileResult = ListItem.extend({ presigned_url: z.string().nullish() });
 const TranscriptPage = z
-  .object({ next_cursor: z.string().nullish(), segments: z.array(z.unknown()).optional(), marks: z.array(z.unknown()).optional() })
+  .object({
+    next_cursor: z.string().nullish(),
+    segments: z.array(z.unknown()).optional(),
+    marks: z.array(z.unknown()).optional(),
+    // The pinned package reports these on every page of a list block.
+    total: z.number().int().min(0).optional(),
+    offset: z.number().int().min(0).optional(),
+    returned: z.number().int().min(0).optional(),
+  })
   .passthrough();
 
 function toSummary(item: z.infer<typeof ListItem>): RecordingSummary {
@@ -280,6 +293,7 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
     const items: unknown[] = [];
     const done = (): TranscriptBlock => ({ block: name, items: stripSecrets(items) as unknown[], status: items.length ? "items" : "empty" });
     let cursor: string | undefined;
+    let advertised: number | undefined;
     for (let guard = 0; guard < 10_000; guard++) {
       const args: Record<string, unknown> = { file_id: id, block: name, limit: 500 };
       if (cursor) args.cursor = cursor;
@@ -307,8 +321,24 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
       if (Array.isArray(parsed) && !cursor) return { block: name, items, status: "unavailable" }; // empty source_list
       const page = TranscriptPage.safeParse(parsed);
       if (page.success && (page.data.segments || page.data.marks)) {
-        items.push(...(page.data.segments ?? page.data.marks ?? []));
-        if (!page.data.next_cursor) return done();
+        const got = page.data.segments ?? page.data.marks ?? [];
+        // Cross-page consistency (Codex review of 7c26e4b, F2): each page must
+        // start where the last ended, report what it returned, and keep the
+        // total it first advertised; the last page must reach that total.
+        // Anything else is a truncated or shifting transcript: a failed fetch.
+        const { total, offset, returned } = page.data;
+        if (offset !== undefined && offset !== items.length) throw incomplete();
+        if (returned !== undefined && returned !== got.length) throw incomplete();
+        if (total !== undefined) {
+          if (advertised === undefined) advertised = total;
+          else if (total !== advertised) throw incomplete();
+        }
+        items.push(...got);
+        if (advertised !== undefined && items.length > advertised) throw incomplete();
+        if (!page.data.next_cursor) {
+          if (advertised !== undefined && items.length !== advertised) throw incomplete();
+          return done();
+        }
         if (page.data.next_cursor === cursor) throw incomplete(); // a cursor that does not advance
         cursor = page.data.next_cursor;
         continue;

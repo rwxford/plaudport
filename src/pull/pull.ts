@@ -227,6 +227,8 @@ export interface ReconcileComparison {
   /** Recording folders whose manifest cannot be read / is missing: not counted as archived. */
   unreadableManifests: number;
   withoutManifest: number;
+  /** Manifest parses but no retained revision verifies: not counted as archived. */
+  unverifiable: number;
 }
 
 /**
@@ -267,6 +269,7 @@ async function runCompare(
     indexDisagreements,
     unreadableManifests: scan.unreadable,
     withoutManifest: scan.withoutManifest,
+    unverifiable: scan.unverifiable,
   };
   const listed = new Set<string>();
   const source = await deps.openSource();
@@ -313,8 +316,11 @@ async function runCompare(
   );
   if (c.missing) log(`  missing by month: ${Object.entries(c.missingByMonth).sort().map(([m, n]) => `${m} ${n}`).join(", ")}`);
   log(`  in the archive but no longer listed by Plaud: ${c.archivedNotListed}`);
-  if (c.unreadableManifests || c.withoutManifest) {
-    log(`  recording folders not counted as archived: ${c.unreadableManifests} unreadable manifest(s), ${c.withoutManifest} without a manifest`);
+  if (c.unreadableManifests || c.withoutManifest || c.unverifiable) {
+    log(
+      `  recording folders not counted as archived: ${c.unreadableManifests} unreadable manifest(s), ` +
+        `${c.withoutManifest} without a manifest, ${c.unverifiable} with no revision that verifies`,
+    );
   }
   if (c.indexDisagreements) {
     log(`  warning: the index disagrees with the archive for ${c.indexDisagreements} recording(s); the manifests were used. Run \`plaudport index rebuild\`.`);
@@ -333,23 +339,27 @@ export function localYmd(iso: string): string {
  * Which recordings the archive holds, from a READ-ONLY scan of the manifests.
  * A folder whose manifest is missing or unreadable is not counted as archived.
  */
-export function scanArchiveMembership(root: string): { ids: Set<string>; unreadable: number; withoutManifest: number } {
+export function scanArchiveMembership(root: string): {
+  ids: Set<string>;
+  unreadable: number;
+  withoutManifest: number;
+  unverifiable: number;
+} {
   const ids = new Set<string>();
   let unreadable = 0;
   let withoutManifest = 0;
+  let unverifiable = 0;
   for (const rel of listRecordingDirs(root)) {
-    const mp = join(absDir(root, rel), "manifest.json");
-    if (!existsSync(mp)) {
-      withoutManifest++;
-      continue;
-    }
-    try {
-      ids.add(parseManifest(readFileSync(mp, "utf8")).id);
-    } catch {
-      unreadable++;
-    }
+    // readRecording only reads: it verifies current, then each retained
+    // revision. A parseable manifest is not enough to count as archived —
+    // some revision must verify (Codex review of 7c26e4b, F1).
+    const r = readRecording(absDir(root, rel));
+    if (r.status === "ok") ids.add(r.manifest.id);
+    else if (r.status === "no-manifest") withoutManifest++;
+    else if (r.reason === "manifest-unparseable") unreadable++;
+    else unverifiable++;
   }
-  return { ids, unreadable, withoutManifest };
+  return { ids, unreadable, withoutManifest, unverifiable };
 }
 
 /** Far beyond any real library (100 per page); reaching it is an error, not "done". */

@@ -24,6 +24,7 @@
  *     "textError": false,             // every transcript/note fetch fails (a non-retryable API error)
  *     "noteError": false,             // only get_note fails (e.g. linked note content that will not load)
  *     "paginationBreaks": 0,          // the first N continuation (cursor) requests answer "not available"
+ *     "truncatedContinuations": 0,    // the first N continuation requests answer an EMPTY terminal page with a changed total
  *     "artifacts": {                  // each appears independently after its own N checks
  *       "transcript": { "after": 0, "items": [...] } | null,   // null = never
  *       "polish":     { "after": 0, "items": [...] } | null,
@@ -203,6 +204,13 @@ server.registerTool(
     const rec = byId(file_id);
     if (!rec || rec.textError) return err("Failed to get transcript: API error: 404 Not Found");
     const b = block ?? "transaction";
+    if (cursor && (state.truncUsed?.[rec.id] ?? 0) < (rec.truncatedContinuations ?? 0)) {
+      state.truncUsed = { ...(state.truncUsed ?? {}), [rec.id]: (state.truncUsed?.[rec.id] ?? 0) + 1 };
+      save();
+      const o = JSON.parse(Buffer.from(cursor, "base64url").toString()).o;
+      const key = b === "mark_memo" ? "marks" : "segments";
+      return text(wrap(JSON.stringify({ file_id, block: b, total: o, offset: o, limit: limit ?? 50, returned: 0, next_cursor: null, [key]: [] })));
+    }
     if (cursor && (state.paginationBreaksUsed?.[rec.id] ?? 0) < (rec.paginationBreaks ?? 0)) {
       state.paginationBreaksUsed = { ...(state.paginationBreaksUsed ?? {}), [rec.id]: (state.paginationBreaksUsed?.[rec.id] ?? 0) + 1 };
       save();
