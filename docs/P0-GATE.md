@@ -1,0 +1,90 @@
+# P0 exit gate — results
+
+Milestone P0 of [`PRD-PIPELINE.md`](PRD-PIPELINE.md) §9; checklist from
+[`P0-PLAN.md`](P0-PLAN.md) §9. Evidence classes per `CLAUDE.md` §3a:
+**(a)** automated, **(b)** live-account, **(c)** calibration. Counts only —
+never recording ids, titles or transcript text. A check not yet run is
+**pending**, with who runs it; a simulated check never stands in for a live one.
+
+**Status: automated checks pass; every live-account check is pending (owner).**
+
+| # | Check | Class | Status | Evidence |
+|---|---|---|---|---|
+| G1 | `pull --all --dry-run` lists the whole library; total = Plaud web count | b | **provisional pass** (2026-12-10, owner) — 1 recording unexplained; final once explained or the criterion is revised | listed **1,117** (12 pages, 0 duplicates) vs **1,118** = the sum of the counts Plaud shows on all 20 folders under My files, read minutes apart. The earlier "gap" (1,100 vs 1,001; 1,117 vs 1,018) compared against the Recordings folder alone; the other 19 folders hold the rest. **Residual 1 is not yet explained** (candidates: Plaud's built-in sample recording, or a recording synced between the two counts) — to settle it, read the folder counts and run `--all --dry-run` back to back. Trash (emptied) and Team Files (0) ruled out on the way. The listing carries no folder field, so the archive does not mirror folders (question for a later milestone). |
+| G1a | Same via the local `@plaud-ai/mcp` process confirms filtered paging (F2) | b | **distinctness: pass** (2026-12-09, owner) | 1,100 distinct ids, 0 duplicates across 12 pages (0.3.14, legacy route) |
+| G1c | Real `pull --all`; `audio_ok` count = listed (minus audio-less); `report --verify-audio 20` all match | b (+a) | **(a) pass** on the fake · **(b) partial pass** (2026-12-10, owner): range 2026-11-15 → present only (storage; see below) · full library **pending** storage | 151 listed / **151 audio_ok**, 0 failed · sample re-hash **20/20** · 2.8 GB for 151 (~19 MB each) |
+| G2 | Dense day (≥ 10): `pull --since D --until D --dry-run` = web count for D | b | **pass** (2026-12-11, owner) | D = 2026-12-07: listing **11** (1 page, 0 duplicates, 4.6 h recorded) vs Plaud web **11** across all folders (10 in Recordings, 1 in Personal; owner via Claude in Chrome, read-only), durations totalling 4 h 34 m; no recordings near the day boundary. The owner's first manual count (8) missed three because the web Recordings list is not reliably date-sorted (three Dec 7 items sat at the bottom of its 1,023 rows) and one was in Personal. |
+| G3 | Expired URL. (a) `PLAUDPORT_DEBUG_URL_AGE_HOURS=25` → refresh, attempts 0; (b) a real URL kept past 24 h → storage refuses it (403) → a refreshed URL downloads the archived bytes | a + b | **(a) pass** (`pull.test.ts`: forced age and a real 403 from the fake; the helper itself: `gate/g3b.test.ts`) · **(b) pass** (owner, 2026-12-11) | (b) `gate g3b finish`: kept URL age 24.7 h · expired URL **refused by storage (HTTP 403)** · refreshed URL **downloaded** · sha256 **matches** the archived audio → **G3b PASS** |
+| G4 | Transcript-less recording lands `plaud_text_pending` and later resolves | b | **pass** (2026-12-10 → 12-11, owner) | 2026-12-10 first pull: transcript pending on 16 of 151; 2026-12-11 ordinary pull: pending on **4 of 155** — the others' transcripts were collected on later pulls (text +18 artifacts, 3 bundles resolved that run) |
+| G5 | Late-synced recording (device offline a day) discovered by the overlap window | b | **(a) pass** on the fake · **(b) pending** — owner, needs one day | created − start: — h (from `report --lag`) |
+| G6 | `pull --reconcile` reports 0 defects after G1 | b | **bounded pass on `6416ec7`** (compare-only unchanged since); full-library pending storage — owner. While the archive covers only 2026-11-15 onward (storage), run `pull --reconcile --compare-only --since 2026-11-15`: it writes nothing and is recorded as a **bounded** comparison, not a full-library reconciliation (a plain `--reconcile` would download every pre-11-15 recording). The full-library G6 stays pending until storage allows the backfill. | **Bounded rerun 2026-12-11 on head `6416ec7` (owner): pass** — right after an ordinary pull (2 new December recordings archived): 1,123 in Plaud, 157 archived (all verify) · **0 missing in scope** · 966 outside it by choice · **0** archived-but-no-longer-listed. (A compare run immediately after the pull stopped with `listing failed (rate_limited)` and gave no result, as designed; the rerun a minute later passed. A compare before that pull correctly reported the 2 not-yet-pulled recordings.) Compare-only code is unchanged after `6416ec7`. **Earlier evidence for `fa6ee32` (kept as recorded):** bounded rerun 2026-12-11 (owner): pass — 1,121 in Plaud, 155 archived · **0 missing in scope** (on/after 2026-11-15) · 966 outside it by choice · **0** archived-but-no-longer-listed. Full-library G6 pending storage. Superseded first run (before the Codex `a76bb6a` fixes): the comparison changed after it (manifest-based membership, local day scope, stall detection: Codex review of `a76bb6a` F3, F6, F7), so the owner reruns the same command on the new head before G6 is counted. Earlier result: `--reconcile --compare-only --since 2026-11-15`: 1,117 in Plaud, 151 archived · **0 missing in scope** · 966 outside it by choice (2026-05…2026-11-14) · **0** archived-but-no-longer-listed. Full-library G6 pending storage. |
+| G7 | `index rebuild` reproduces the **derived tables** identically (`recordings`, `recording_artifacts`, `sync_lag_samples`) | a + b | **(a) pass** (`ledger.test.ts`, demo step 7) · **(b) pass** (2026-12-11, owner, head `fa6ee32`) | right after an ordinary pull: 155 dirs → **155 indexed**, 0 corrupt, 0 orphaned; `index rebuild` reported the derived tables **identical** to the index they replaced |
+| G8 | Every automated test (T2–T11) green in CI | a | pass locally (`npm test`, `npm run demo`); CI: see the PR | — |
+
+## Plaud 4.0 (found 2026-12-09)
+
+Plaud shipped 4.0 (desktop 4.3) after the plan was approved, and
+`@plaud-ai/mcp` moved from the pinned 0.3.14 to 0.3.18 (2026-11-30 → 12-07).
+The new versions add a V2 recording service (`list_recordings` with cursors,
+`get_recording`, `read_content`, folders via `list_folder`/`get_node`, a
+`get_changes` feed, Team Files, and write tools) and call the tools P0 uses
+(`list_files`, `get_file`, `get_transcript`, `get_note`) **legacy**: they keep
+working on the old authorization, but a 4.0-upgraded login may be refused with
+"use list_recordings instead". On 2026-12-09 the pinned 0.3.14 still listed the
+library (G1 above), so the legacy route works today. Whether audio, transcripts
+and notes still read correctly on 4.0 data is unverified (a one-day real pull
+answers it). The PRD §4 assumptions need revisiting before P0 can close; see
+the owner question in PR #12.
+
+## Also to record during the live run
+
+- **R2 — refresh-token lifetime.** `plaudport doctor` prints the refresh
+  token's expiry date after `login`; record it here, and the date of the
+  first `AuthError` (exit 4) if one happens.
+- **Audio host — found 2026-12-09.** The first live pull (one day, 8
+  recordings) refused all 8 downloads: `get_file`'s presigned audio comes from
+  `prod-plaud-content-storage.s3-accelerate.amazonaws.com`. Added to the
+  default allowlist and `.env.example`; a refused host now retries on the next
+  run instead of backing off. Same run: transcript, polished transcript,
+  outline and note were **present on 8/8** (Plaud text reads on 4.0 data);
+  highlights still pending. Retry after the fix (2026-12-09, owner): **audio 8/8
+  ok, `report --verify-audio 8` 8/8 match**, 17 requests for the run (41
+  before re-checks fetched only pending artifacts). Archive size for the 8:
+  248 MB (~31 MB per recording) — a whole-library backfill (~1,100) likely
+  exceeds the 12.9 GB free on the owner's Mac; `--dry-run` now estimates it
+  from recorded hours: **~44.5 GB** for the remaining 807.8 h (measured
+  ~55 MB per recorded hour). G1c (full backfill) is blocked on storage. **Owner
+  decision 2026-12-10:** archive from **2026-11-15** for now (no external
+  drive; 2026-11-01 onward was ~10 GB, too close to the free space);
+  recordings before that stay in Plaud. G1c is therefore run on the
+  2026-11-15 → present range and recorded as **partial**; the full-library backfill stays pending until storage exists.
+- **Rate limits (R3).** `report` prints requests and 429s for the last run.
+  *2026-12-11 (owner, ordinary pull, 99 listed):* 205 requests, 21 rate-limited, 0 failures.
+  *2026-12-11 (owner, second ordinary pull):* 178 requests, 17 rate-limited, 0 failures.
+  *2026-12-10 (owner, 11-15 → present, 151 recordings):* **1,001 requests, 105
+  rate-limited (429)**, all absorbed by backoff (0 failures). Plaud's limit is
+  tighter than the 250 ms spacing; keep measuring before changing it (§13).
+- **G1 gap — Trash (2026-12-10, owner via Claude in Chrome):** Trash held
+  **103** items while Recordings showed **1,018**; the listing showed **1,117**
+  minutes later (Recordings + Trash = 1,121). The legacy `list_files` appears
+  to include trashed recordings (no trash field in the listing). The owner is
+  emptying Trash; the listing after that is the confirming check.
+  **Result (2026-12-10): refuted.** After Trash was emptied the listing was
+  unchanged at 1,117. The gap is exactly **99** both times (1,100 vs 1,001;
+  1,117 vs 1,018) while both grew by 17, so it is a fixed set of recordings
+  outside "My files → Recordings". Leading hypothesis: recordings uploaded
+  by PlaudPort's v1 share/Gong import, filed elsewhere by Plaud 4.0. Owner to
+  check what else My files holds. **Resolved:** the other 19 folders under
+  My files hold the 99 (sum of all folders 1,118 vs 1,117 listed); see G1.
+- **Folder badges are not exact (2026-12-11, owner via Claude in Chrome):** the
+  Personal folder's badge said 34 while it held 35 items (a file directly in
+  the folder was not counted). G1's residual 1 compared the listing with the
+  sum of folder badges, so it may be a badge artefact; not proven, so G1
+  stays provisional.
+- **FR3 live:** highlights (`mark_memo`) present on 6 of 151 recordings.
+
+## Pending by design (class c)
+
+Overlap window (14 d) and text timeout (7 d) calibration: measurement
+installed (`report --lag`); decision at 30 days of samples or P6, whichever is
+first. Restore verification (FR14d) is P5.

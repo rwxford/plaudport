@@ -1,6 +1,8 @@
 # P0 Plan — Pull
 
-**Milestone:** P0 of `PRD-PIPELINE.md` · **Status:** v4 — **approved for
+**Milestone:** P0 of `PRD-PIPELINE.md` · **Status:** v4 — approved, **implemented**
+(2026-11-10; deviations found while building are in §12; live gate in
+`P0-GATE.md`, pending) · was: **approved for
 implementation** (independent review, Codex, of `1722e92`; four review cycles,
 `fa7bd06`→`1722e92`, plus a working-agent read); two nonblocking wording
 cleanups (P0-D5, T10) applied after approval, 2026-11-09 · **Implements:** FR1, FR1a–d, FR2 (interface +
@@ -79,7 +81,7 @@ Plaud's published package or docs.
 | # | Decision | Reasoning |
 |---|---|---|
 | P0-D1 | `plaud-mcp` adapter = exec a **pin-installed** `@plaud-ai/mcp@<pinned>` as a stdio MCP server; talk to it with `@modelcontextprotocol/sdk` `Client`. The package is installed once into a managed location (`<ApplicationSupport>/PlaudPort/mcp/`, or an opt-in repo-local `node_modules` entry) and the adapter execs its resolved bin directly. **Not `npx -y` per run** (W1): hourly unattended runs must not depend on a network resolve, and an offline/flaky moment must not fail a pull. `doctor` reports installed-vs-pinned drift and re-installs on request. | F1, F10, W1. Official, refresh-capable, no reverse engineering, no per-run resolution. |
-| P0-D2 | Login is the owner's job, once: `plaudport doctor` detects a missing/expired `~/.plaud/tokens-mcp.json` and tells the owner to run `npx @plaud-ai/mcp login` (browser). PlaudPort never drives the OAuth flow itself. | Keeps PlaudPort out of the credential-acquisition business; the refresh token then carries unattended runs. |
+| P0-D2 | Login is the owner's job, once: `plaudport doctor` detects a missing/expired `~/.plaud/tokens-mcp.json` and tells the owner to run `plaudport login`, which calls the pinned package's **own `login` MCP tool**: Plaud's code runs the browser OAuth and stores the refresh token. PlaudPort never drives the OAuth flow itself and never sees, stores or refreshes a token. *(Amended 2026-11-13, owner-approved: the originally named `npx @plaud-ai/mcp login` does not exist in the pinned package — §12 I1. The package's `install` command was rejected because it also rewrites AI-client configs.)* | Keeps PlaudPort out of the credential-acquisition business; the refresh token then carries unattended runs. |
 | P0-D3 | Ledger = SQLite (`better-sqlite3`), one file under the archive root (`<archive-root>/.plaudport/ledger.sqlite`), **derived and rebuildable** from manifests (FR14c). | PRD §7. Co-locating with the archive means a moved archive brings its ledger. |
 | P0-D4 | The new archive (FR14) is a **new tree**, `<archive-root>/<YYYY>/<MM>/<id>/`, separate from the v1 `data/shares/` and `data/imports/` trees. v1 trees are left untouched in P0; a one-way `plaudport migrate-v1` is a P3 question, recorded in §9. | Avoids two live formats in one tree while keeping v1 commands working. |
 | P0-D5 | P0 already produces **several revisions per recording**: `rev-0001/` holds `meta.json` at discovery (no Plaud text yet), and each Plaud artifact that arrives later (transcript, note, …) adds a further revision carrying the artifacts known so far; `audio.mp3` is written once at the recording root and referenced by all revisions. The full revision/manifest machinery (FR14b) is therefore exercised for real in P0 — `current` + `history`, trimming, fallback — not merely built ahead of P1. | The atomicity contract is load-bearing from the first milestone, so it is tested under real multi-revision writes now. |
@@ -475,7 +477,7 @@ the result is recorded. Anything not run is recorded as **pending** in
 
 | # | Check | Class | Prerequisite | Runs | Evidence recorded |
 |---|---|---|---|---|---|
-| G1 | Full-library paging: `pull --all --dry-run` lists every recording; total equals the count shown in Plaud web (owner reads it off the UI) | b | owner logged in via `npx @plaud-ai/mcp login`; library > 500 (F4) | owner | listed count, web count, pages fetched, 429 count |
+| G1 | Full-library paging: `pull --all --dry-run` lists every recording; total equals the count shown in Plaud web (owner reads it off the UI) | b | owner logged in via `plaudport login`; library > 500 (F4) | owner | listed count, web count, pages fetched, 429 count |
 | G1a | Same as G1 via the local package confirms F2 (filtered paging works) | b | as G1 | owner | page count and distinctness check from `report` |
 | G1c | **Real backfill, not a dry run (C6):** after G1, `pull --all` actually downloads; then verify that **the count of `audio_ok` recordings equals the listed count** (minus any Plaud reports as audio-less) and that **sha256 re-verification of a random sample (≥ 20, or all if fewer) passes**. A run where downloads silently failed cannot pass this. | b (+ a on fake) | G1 done; disk + time (R3) | owner | audio_ok vs. listed, sample hashes re-verified |
 | G2 | Dense day: `pull --since <day> --until <day> --dry-run` on a day with ≥ 10 recordings matches the web UI for that day. The `--until` bound is what makes the total comparable to one day (C6). | b | owner picks the day | owner | count vs. web count |
@@ -503,6 +505,8 @@ calibration (class c, §7); restore verification (FR14d, P5).
   `--all` on a 1,000+ library is ~1,000 `get_file` calls plus audio; expect it
   to take an hour or more the first time and say so in the README.
 - **R4. Disk.** ~50 h/month of MP3 at Plaud's bitrate is roughly 2–3 GB/month.
+  *Measured 2026-12-09:* ~55 MB per recorded hour, and the owner records ~115
+  h/month, so ~6 GB/month; the whole library (812 h) is ~45 GB.
   `doctor` prints free space at the archive root.
 - **R5. Timezone edges.** Window arithmetic in UTC with a day of slack each
   side (F6) and the overlap window mean an off-by-one cannot lose a recording,
@@ -524,6 +528,10 @@ calibration (class c, §7); restore verification (FR14d, P5).
 - **Q1 (for P3).** Migrate v1 `data/shares/` and `data/imports/` into the new
   tree? Those recordings have no Plaud id of their own (share imports do have
   the uploaded `of_` id); defer.
+- **Q3 (later; found in the live gate).** Plaud 4.0 has folders; the legacy
+  listing carries no folder field, so the archive does not mirror the owner's
+  folders. Capture folder membership (via the 4.0 `list_folder`/`get_node`
+  tools) if the owner wants it, e.g. for publishing or search.
 - **Q2 (for P1).** The transcript pager returns utterances with speaker labels
   from Plaud; P1's normalized transcript must keep Plaud's labels as
   `plaud/` provenance only, never as identity (FR8a).
@@ -533,7 +541,7 @@ calibration (class c, §7); restore verification (FR14d, P5).
 ```bash
 npm install                              # adds better-sqlite3, @modelcontextprotocol/sdk
 npm run doctor -- --install-mcp          # pin-installs @plaud-ai/mcp (P0-D1), then checks
-npx @plaud-ai/mcp@<pinned> login         # once; browser; tokens in ~/.plaud/
+npm run login                            # once; Plaud's own sign-in in the browser; tokens in ~/.plaud/
 npm run doctor                           # all green before pulling
 npm run pull -- --since 2026-10-15 --until 2026-10-15 --dry-run  # G2 one-day check, writes nothing
 npm run pull -- --all                    # first full archive; long (R3)
@@ -545,3 +553,124 @@ A bare `npm run pull` (no `--since`/`--all`) only reaches back
 `PLAUDPORT_PULL_OVERLAP_DAYS` (default 14); the **first** archive needs `--all`
 (or `--since <date>`) to backfill history (W3). The README's "Pull your library"
 section leads with that.
+
+## 12. Implementation notes (2026-11-10)
+
+What building P0 found that this plan did not say, or said differently. Spec
+consequences are in `PRD-PIPELINE.md` v10.
+
+| # | Finding | What the code does | Plan/PRD |
+|---|---|---|---|
+| I1 | **`npx @plaud-ai/mcp login` does not exist** in the pinned 0.3.14: sign-in is the package's `login` MCP tool, or its `install` command (which also rewrites Claude/Codex client configs). | `plaudport login` spawns the pinned package and calls its own `login` tool; Plaud's code runs the browser OAuth and writes `~/.plaud/tokens-mcp.json`. PlaudPort still never sees, stores or refreshes a token. | **P0-D2 amended — approved by the owner 2026-11-13.** PRD §4. |
+| I2 | The package reads `PLAUD_API_BASE` (and other `PLAUD_*`) from its environment — the same names PlaudPort's `.env` uses for the v1 web API. Inherited, it would send the OAuth bearer to the wrong host. | The child gets a **minimal environment** (PATH, HOME, locale, proxy + CA vars) plus `PLAUD_TELEMETRY_DISABLED=1`; a test spawns it and checks no other `PLAUD_*` arrives. | PRD §4 |
+| I3 | `--until D` as `D + 1` (§7 step 1) makes G2's one-day count include the next day. | An explicit `--until` is an exact inclusive bound; runs without it keep one day of slack past today (F6). | §7 superseded here |
+| I4 | Rebuild must reproduce `recording_artifacts.last_checked_at` / `present_rev`, which the §6 manifest example (strings per artifact) cannot carry. | `states.artifacts.<a>` is `{state, lastCheckedAt, presentRev}`. `manifest.states` is the authority; `meta.json` holds a snapshot as of its revision. State-only changes (retry counters, last-seen, last-checked) are **manifest-only swaps** — a failed download does not mint a revision. | §6 example superseded |
+| I5 | The startup sweep would re-verify every revision of every recording on every run. | Ledger column `manifest_hash` (derived; rebuild recomputes it): an unchanged manifest is skipped; a changed or unknown one is verified and its row re-derived. `last_seen_at` is refreshed at most hourly to avoid manifest churn. | §3 + 1 column |
+| I6 | An explicitly empty highlights block (no button presses) is final; waiting 7 days for it kept nearly every bundle pending. | Resolves `absent` immediately; "not available yet" stays pending. | PRD FR1b |
+| I7 | `first_seen − start_at` is inflated by backfills (`--all` first-sees year-old recordings), so "2 × max" of it is meaningless. | `report --lag` prints both; the implied window uses Plaud's `created_at − start_at`. | §7 table |
+| I8 | G1c needs a hash re-check the plan named but no command provided. | `report --verify-audio N` (read-only; exit 1 on mismatch). | §9 G1c |
+| I9 | Exit code for "needs sign-in" was unspecified. | `pull` exits **4** with the login instruction (0 ok · 1 error · 2 defects · 3 busy). | §7 |
+| I10 | The presigned-audio host of the developer API is not known; the allowlist names the v1 buckets. | Downloads refuse non-allowlisted hosts (and non-HTTPS); the run logs the refused **hostname** once so the owner can add it deliberately. Recorded as a G-run item in `P0-GATE.md`. | — |
+| I11 | Dependency versions. | `@modelcontextprotocol/sdk` **1.32.2** (≤ 1.31 carries published advisories); `better-sqlite3` **12.11.1** (13.x needs Node 22; the repo supports 20). Both exact-pinned. The pre-existing `zod` 3.x advisory is unchanged here. | P0-D7 |
+| I12 | A recording's directory must not move if Plaud later edits `start_at`. | The dir is fixed at first sight; discovery finds it through the ledger, not by recomputing. | §6 |
+| I13 | Some platforms reject `fsync` on a directory fd. | Treated as a best-effort no-op there (the strongest guarantee available); the spy test still checks every directory sync is issued. | §6 |
+
+### Review response (implementation, `df9e081` → `fc957b8`)
+
+Independent review (Codex) of the implementation PR at `df9e081`: request
+changes, four findings, each reproduced on synthetic data. All fixed, each with
+a regression test that fails on `df9e081`:
+
+| # | Finding | Fix |
+|---|---|---|
+| CR-1 | **[P1]** The oldest pending bundles always filled the per-run text cap; later recordings could age out to `absent` without ever being checked. | Selection is never-checked first, then least-recently-checked; the cap counts fetches only; a bundle ages out only after at least one check (§4, §7 step 4 amended). |
+| CR-2 | **[P1]** Writing after a revision fallback copied the fallback revision's files but kept the newer manifest's `present` states, so an artifact could be dropped and never re-fetched. | Artifacts the verifying revision lacks are reopened (`pending`, age-out clock restarted) — in `pull` and in the startup sweep / `index rebuild` — and fetched again. |
+| CR-3 | **[P1]** A note entry with metadata but no string body (e.g. `data_content_error` when the package's linked-content fetch fails) counted as `present`. | A note is present only with a non-empty string body; anything else stays pending. |
+| CR-4 | **[P2]** `data_link` (a signed URL) survived into `plaud/note.json`. | Transcript blocks and notes are passed through `stripSecrets` in the adapter and again before persistence; it also drops any signed-URL string value. |
+
+Also added for the live gate: `plaudport gate g3b start|finish` (G3b).
+
+Re-review of `51db58e`: the four reproductions pass; one new finding.
+
+| # | Finding | Fix |
+|---|---|---|
+| CR-5 | **[P1]** A failed text fetch updated no timestamp, so a persistently failing recording stayed "never checked" and took the whole per-run cap every run. | The manifest records `states.textLastAttemptAt` on every attempt, success or failure (ledger column `text_last_attempt_at`, derived); scheduling rotates on it. Failures are still not *checks* (`lastCheckedAt` unchanged), so a failing recording never ages anything out — it is retried, fairly, indefinitely (FR1c spirit). |
+
+The re-review also saw one intermittent failure of the cross-process lock test.
+
+| # | Finding | Fix |
+|---|---|---|
+| CR-6 | **[P1, root-caused from the failure output]** A second acquirer got the lock while the holder reported `HELD`, with no busy error. Cause: the test holder dropped its `ArchiveLock` reference; the GC finalized the better-sqlite3 connection, closing the fd, and the OS released the lock while the process believed it held it. Reproduced deterministically with a forced GC. Production callers keep the reference until `release()`, so `pull`/`index rebuild` were not affected, but the guarantee must not depend on that. | `lock.ts` keeps a module-level strong reference to every held lock until `release()` or exit. Regression test (`hold-gc`: drop the reference, force GC, then contend) fails without the fix. The extended `SQLITE_BUSY_*` check added earlier stays as hardening; it did not explain this failure. |
+
+### Private review of `95fcf41` (target `main`, base `a6a8569`)
+
+Four findings, all fixed in one commit, each with a regression test that fails
+(or, for CR-9, hangs) on `95fcf41`:
+
+| # | Finding | Fix |
+|---|---|---|
+| CR-7 | **[P1]** Discovery saves recordings newest-first as it lists; an interrupted pull advanced the ledger's newest `start_at`, so the next ordinary window could start after older recordings never reached. | `src/pull/discoveryState.ts`: `.plaudport/discovery.json` (atomic, under the lock) records the newest `start_at` seen by a **completed** listing — the window's base — and any unfinished listing's range, which the next ordinary pull resumes. No file yet → the earlier behaviour. PRD FR1a v12. |
+| CR-8 | **[P1]** Discovery adopted a recording from its manifest without the fallback reconciliation, so after a corrupt newest revision a `present` note with no file stayed indexed and was never re-fetched on a resolved bundle. | One `readReconciled()` used by discovery, audio, text and `--recheck-text`: a fallback read reopens the artifacts the verifying revision lacks and commits that before anything is indexed. |
+| CR-9 | **[P2]** A write-stream error (disk full) while waiting for `drain` never resolved the wait and left a rejected promise unhandled. | Every wait races a single captured stream error; it becomes `DownloadError("disk_write")` and the attempt is recorded and retried. Test writes to `/dev/full`. |
+| CR-10 | **[P2]** A fresh archive root and its missing parents were created without syncing their directory entries. | `ensureDirDurable()` creates and fsyncs each new directory and its parent up to an existing ancestor; used for the archive root and `.plaudport/`. |
+
+### Private re-review of `26b65cb` (target `main`, base `a6a8569`)
+
+Seven findings, all fixed; each has a regression test that fails without its
+fix (F5 is documentation):
+
+| # | Finding | Fix |
+|---|---|---|
+| CR-11 | **[P1]** A dir without `manifest.json` (e.g. after a partial restore) was treated as an interrupted initialization; with `rev-0001` already pruned, recovery deleted the whole dir, audio and newer revisions included. | `completeInterruptedInit` acts only when the dir holds nothing but initialization debris; otherwise it returns `orphaned`: never modified or deleted, reported by `pull` and `index rebuild` (exit 1), not indexed, never re-initialized by discovery. PRD FR14b v13. |
+| CR-12 | **[P1]** The adapter discarded already-fetched transcript blocks when `get_note` failed, so a persistent note error kept an available transcript out of the archive. | Each block and the note are fetched independently; a failure is reported per piece (`status: "error"` / `noteError`), the rest are saved. A failed fetch is not a check: that artifact keeps its `lastCheckedAt`, is retried, and never ages out unasked (free age-out requires every pending artifact to have been checked). PRD FR1b v13. |
+| CR-13 | **[P2]** With `PLAUDPORT_REVISION_HISTORY=1`, a revision written after a fallback kept the corrupt revision in history and cleanup deleted the only verified one. | `withRevision(…, base)` starts history at the revision the new one was built from (the verified fallback), dropping unverifiable newer ones first. |
+| CR-14 | **[P2]** The dry-run disk estimate counted only ids missing from the index, so after an interrupted backfill it could say ~0 GB while many indexed recordings still lacked audio. | Estimated from audio status: every listed recording without `audio_ok`. |
+| CR-15 | **[P2]** `doctor --install-mcp && login` never reaches `login` on a fresh install (doctor exits 1 while signed out). | README, `docs/CLI.md` and `plaudport help` give the steps one per line; pasteable blocks no longer carry inline `#` comments (zsh passes them as arguments). |
+| CR-16 | **[P2]** `get_file` details stayed in memory unless text arrived in the same run, so later revisions inherited `detail: null`. | A successful audio download writes a revision whose `meta.json` carries the sanitized details (files carried forward), before the manifest swap that records the audio. One more revision per recording; P0-D5 unchanged in spirit (revisions accrete as facts arrive). |
+| CR-17 | **[P2]** Two first runs racing to create the archive dir: the loser crashed with `EEXIST` before reaching the lock. | `mkdirsDurable` accepts a directory created concurrently, so both reach the lock and the loser exits 3 ("archive busy"). |
+
+### Codex review of `3a7406e`, and the owner's compare-only request
+
+| # | Finding | Fix |
+|---|---|---|
+| CR-18 | **[P1]** A successful `get_note` whose entries carry `data_content_error` (linked body failed to load) was treated as a check, so the note could age out without ever being fetched. | The adapter reports it as a failed note fetch (`noteError: note_content_error`): retried, never a check, never ages out unasked. Test: pending past the deadline, archived once it loads. |
+| CR-19 | **[P1]** An artifact that cannot be read (e.g. `EISDIR`) threw out of verification instead of falling back. | Unreadable = fails verification; the reader tries the next retained revision. Test: current artifact replaced by a directory → fallback, the pull continues and re-fetches. |
+| CR-20 | **[P2]** `--reconcile --until` (or `--since`) could produce a clean result for a bounded window. | `--reconcile` always lists the whole library (`computeWindow` ignores bounds); `--until` is refused, `--since` is refused unless `--compare-only`, where it only scopes the check and the run is labelled **bounded**. |
+| CR-21 | **[P2]** G1 was recorded as passed with one recording unexplained. | `P0-GATE.md`: G1 is a **provisional** pass until the residual 1 is explained or the criterion is revised. |
+| owner | `--reconcile` would download every pre-11-15 recording on a storage-limited Mac. | `pull --reconcile --compare-only [--since D]`: lists everything, writes nothing (no archive writes, no defect rows), reports missing total, by month, within scope, and archived-but-no-longer-listed; exit 2 when anything in scope is missing. |
+
+### Codex review of `a76bb6a` (target `main`, base `a6a8569`)
+
+Seven findings, all fixed; each regression test fails with its fix reverted:
+
+| # | Finding | Fix | Regression test |
+|---|---|---|---|
+| CR-22 | **[P1]** The pinned package fetches `data_link` bodies itself and only filters hosts when `PLAUD_DATA_LINK_ALLOWED_HOSTS` is set; PlaudPort never set it (NFR2). | `mcpChildEnv(allowedHosts)` passes the validated allowlist to the child (minimal env kept; credentials, API base and `PLAUD_DATA_LINK_ALLOW_INSECURE` excluded); `openMcpSource` requires it. A refused link host is surfaced like an audio host (`link_host_not_allowed`), the piece stays pending. | `plaudMcp.test.ts` "[codex a76bb6a F1]" (spawned child via the production `openMcpSource`); `pull.test.ts` "[codex a76bb6a F1]" |
+| CR-23 | **[P1]** A valid first page followed by "not available" was accepted as a complete transcript. | After a page with `next_cursor`, anything but another valid page (or a non-advancing cursor) is `incomplete_pagination`: a failed fetch, transcript pending, other artifacts saved. | `pull.test.ts` "[codex a76bb6a F2]" |
+| CR-24 | **[P1]** Compare-only used the index for membership, so a stale row masked a missing recording. | Membership from a read-only manifest scan; index disagreements, unreadable manifests and manifest-less folders are reported; nothing is written. | `pull.test.ts` "[codex a76bb6a F3]" (stale row and inverse) |
+| CR-25 | **[P1]** An unreadable `manifest.json` (e.g. a directory) threw during the sweep and stopped the run. | The sweep marks that recording corrupt, preserves its files, excludes it from the index and continues. | `pull.test.ts` "[codex a76bb6a F4]" (pull and index rebuild) |
+| CR-26 | **[P2]** An orphan whose `start_at` moved across a month could be initialized and downloaded into a second folder. | Ids of orphaned or corrupt folders found by the sweep are quarantined: discovery never initializes them elsewhere. | `pull.test.ts` "[codex a76bb6a F5]" |
+| CR-27 | **[P2]** A source repeating a full page looped compare-only/dry-run indefinitely; discovery could hit its cap and still mark the range complete. | `listPages()` for all three listings: a full page with nothing new is `listing_stalled`, the page cap is `listing_cap`; both throw, so nothing is marked complete and the pending range is resumed by the next ordinary pull. Overlap that progresses is fine. | `pull.test.ts` "[codex a76bb6a F6]" (unit + end to end) |
+| CR-28 | **[P2]** Compare-only `--since` used the UTC date, unlike the MCP's local-day filter. | `localYmd()` (process TZ, shared with the MCP child) for scope and per-month counts. | `pull.test.ts` "[codex a76bb6a F7]" (TZ=Asia/Tokyo) |
+
+### Codex review of `7c26e4b`
+
+Three findings, all fixed; each regression test fails with its fix reverted:
+
+| # | Finding | Fix | Regression test |
+|---|---|---|---|
+| CR-29 | **[P1]** Compare-only counted a parseable manifest as archived even when every retained revision was corrupt. | `scanArchiveMembership` uses the read-only `readRecording` verifier: counted only if `current` or a retained fallback verifies; otherwise reported (`unverifiable`) and missing when listed in scope. Nothing is written. | `pull.test.ts` "[codex 7c26e4b F1]" (fallback verifies → counted; none verifies → missing, exit 2; archive and index byte-for-byte unchanged) |
+| CR-30 | **[P1]** A first page advertising N segments followed by an empty terminal page with a changed total saved a truncated transcript as complete. | Every page's `offset`, `returned` and `total` are checked against what came before; a changed total, a gap, an overshoot or a terminal count short of the advertised total is `incomplete_pagination` (failed fetch, transcript pending, others saved). | `pull.test.ts` "[codex 7c26e4b F2]" (truncated, then a complete fetch archived) |
+| CR-31 | **[P2]** `host:port` allowlist entries reached the child unnormalized; the package matches bare hostnames. | `mcpChildEnv` applies `hostnameOf` (moved to side-effect-free `src/hostname.ts`, re-exported by `config.ts`), deduplicates, and requires a non-empty result. | `plaudMcp.test.ts` "[codex a76bb6a F1]" extended: `notes.example.com:443` arrives as `notes.example.com` through the production `openMcpSource`, credentials/API base/insecure flag still excluded; an all-empty list is refused |
+
+### Codex review of `6416ec7`
+
+| # | Finding | Fix | Regression tests |
+|---|---|---|---|
+| CR-32 | **[P1]** A page-shaped response that failed the loose page schema fell through to the unpaginated parser (e.g. `offset: "0"` saved the whole first page as one item), and a continuation omitting `offset`/`returned`/`total` passed once the item count reached the advertised total. | Any response with page keys (`segments`, `marks`, `next_cursor`, `offset`, `returned`, `total`) must match a strict page schema (integer `offset`/`returned`/`total`, `next_cursor` string or null, exactly one list); otherwise `incomplete_pagination`: artifact pending, others saved. Unpaginated block bodies (no page keys) are still accepted. | `pull.test.ts` "[codex 6416ec7] …offset is the string \"0\"…" and "…repeats segment 1 and omits offset/returned/total…" (each then archived by a valid fetch; both fail without the fix); `plaudMcp.test.ts` "[codex 6416ec7] a valid UNPAGINATED block body…" |
+
+### Codex review of `efb5f5c`
+
+| # | Finding | Fix | Regression test |
+|---|---|---|---|
+| CR-33 | **[P2]** The page classifier treated any body with `total` (or `offset`/`returned`) as a page, so a valid unpaginated outline such as `{"title":…,"total":1,"topics":[…]}` became `incomplete_pagination` and stayed pending. | A first response is a page only by pagination-specific keys: `segments`/`marks`, `next_cursor`, or the pinned package's envelope (`file_id` with `block`). Every continuation is still held to the strict page schema. | `plaudMcp.test.ts` "[codex 6416ec7/efb5f5c] a valid UNPAGINATED block body…" now runs both fixtures, including Codex's outline with `total` (fails without the fix); the strict first-page and continuation tests still pass |
