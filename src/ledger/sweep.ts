@@ -57,8 +57,19 @@ export function sweepArchive(
       }
       res.completed++;
     }
-    const hash = sha256(readFileSync(mp));
     const row = ledger.byDir(rel);
+    // A manifest that cannot even be read (a directory in its place, EACCES,
+    // EIO) makes THIS recording corrupt: reported, files preserved, excluded
+    // from the index — and the sweep goes on with the others (Codex review of
+    // a76bb6a, F4).
+    let hash: string;
+    try {
+      hash = sha256(readFileSync(mp));
+    } catch {
+      res.corrupt.push(rel);
+      if (row) ledger.remove(row.id);
+      continue;
+    }
     if (!opts.force && row && row.manifest_hash === hash) {
       seen.add(row.id);
       continue;

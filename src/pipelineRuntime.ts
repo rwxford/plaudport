@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import type { PipelineConfig } from "./config.js";
-import { childEnv, createPlaudMcpSource, PACKAGE, resolveEntry } from "./sources/plaudMcp.js";
+import { createPlaudMcpSource, mcpChildEnv, PACKAGE, resolveEntry } from "./sources/plaudMcp.js";
 
 /** Wiring shared by the v2 CLI commands (pull, login, doctor). */
 
@@ -20,12 +20,13 @@ export function mcpEntryOrThrow(cfg: PipelineConfig): string {
   return entry;
 }
 
-export function openMcpSource(cfg: PipelineConfig, requestTimeoutMs: number) {
+/** `allowedHosts` is the validated PLAUD_ALLOWED_HOSTS list (config.allowedHosts). */
+export function openMcpSource(cfg: PipelineConfig, requestTimeoutMs: number, allowedHosts: readonly string[]) {
   const entry = mcpEntryOrThrow(cfg);
   return createPlaudMcpSource({
     command: process.execPath,
     args: [entry],
-    env: childEnv(),
+    env: mcpChildEnv(allowedHosts),
     requestTimeoutMs: Math.max(60_000, requestTimeoutMs),
   });
 }

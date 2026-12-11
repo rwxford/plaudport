@@ -37,6 +37,19 @@ const PASS_ENV = [
   "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
 ];
 
+/**
+ * The environment for the pinned MCP child: the minimal pass-through set,
+ * telemetry off, and PlaudPort's validated host allowlist as the package's
+ * linked-content filter. The package fetches note/transcript bodies behind
+ * `data_link` itself, and only filters their hosts when
+ * PLAUD_DATA_LINK_ALLOWED_HOSTS is set (NFR2; Codex review of a76bb6a, F1).
+ * PLAUD_DATA_LINK_ALLOW_INSECURE is never passed.
+ */
+export function mcpChildEnv(allowedHosts: readonly string[], parent: Record<string, string | undefined> = process.env): Record<string, string> {
+  if (!allowedHosts.length) throw new Error("the MCP child needs a non-empty host allowlist");
+  return childEnv(parent, { PLAUD_DATA_LINK_ALLOWED_HOSTS: allowedHosts.map((h) => h.trim().toLowerCase()).filter(Boolean).join(",") });
+}
+
 export function childEnv(parent: Record<string, string | undefined> = process.env, extra: Record<string, string> = {}): Record<string, string> {
   const env: Record<string, string> = {};
   for (const k of PASS_ENV) {
@@ -245,6 +258,10 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
         await new Promise((r) => setTimeout(r, base * 2 ** attempt));
         continue;
       }
+      // The package refused a linked-content host (our allowlist): surface the
+      // hostname so the owner can add it deliberately, like audio hosts.
+      const refused = /host not in allowlist:\s*([a-z0-9.-]+)/i.exec(text);
+      if (refused) throw new SourceError(`Plaud MCP ${name}: linked content host not allowed`, "link_host_not_allowed", refused[1]!.toLowerCase());
       throw new SourceError(`Plaud MCP ${name} failed`, kind === "rate" ? "rate_limited" : kind === "retry" ? "upstream" : "tool_error");
     }
   }
@@ -268,16 +285,22 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
       if (cursor) args.cursor = cursor;
       const text = await callTool("get_transcript", args);
       const inner = unwrapUntrusted(text);
+      // Once a page has promised more (next_cursor), anything but another
+      // valid page means the transcript is INCOMPLETE: a failed fetch, never a
+      // shorter transcript (Codex review of a76bb6a, F2). The caller keeps the
+      // artifact pending and the other artifacts are still saved.
+      const incomplete = () => new SourceError("transcript pagination ended before the last page", "incomplete_pagination");
       if (inner === null) {
+        if (cursor) throw incomplete();
         // Plain-text status lines from the package: "…but it is empty…" is a
         // final answer; "not available" / "no content … yet" mean pending.
-        if (items.length) return done();
         return { block: name, items, status: /\bis empty\b/i.test(text) ? "empty" : "unavailable" };
       }
       let parsed: unknown;
       try {
         parsed = JSON.parse(inner);
       } catch {
+        if (cursor) throw incomplete();
         if (inner.trim()) items.push(inner); // a non-JSON block body is one item
         return done();
       }
@@ -286,9 +309,11 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
       if (page.success && (page.data.segments || page.data.marks)) {
         items.push(...(page.data.segments ?? page.data.marks ?? []));
         if (!page.data.next_cursor) return done();
+        if (page.data.next_cursor === cursor) throw incomplete(); // a cursor that does not advance
         cursor = page.data.next_cursor;
         continue;
       }
+      if (cursor) throw incomplete();
       // A non-list JSON block (e.g. an outline object) is one item.
       if (parsed !== null && parsed !== "") items.push(parsed);
       return done();
@@ -326,6 +351,11 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
       // note whose linked content will not load) must not discard the others
       // (private re-review of 26b65cb, finding 2). Auth failures still abort.
       const errorClassOf = (e: unknown) => (e as { errorClass?: string }).errorClass ?? "text_error";
+      const blockedHosts: string[] = [];
+      const noteHost = (e: unknown) => {
+        const h = (e as { host?: string | null }).host;
+        if (h && !blockedHosts.includes(h)) blockedHosts.push(h);
+      };
       const transcript: TranscriptBlock[] = [];
       const blocks = want?.blocks ?? (["transaction", "transaction_polish", "outline", "mark_memo"] as const);
       for (const b of blocks) {
@@ -333,16 +363,18 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
           transcript.push(await block(id, b));
         } catch (e) {
           if (e instanceof AuthError) throw e;
+          noteHost(e);
           transcript.push({ block: b, items: [], status: "error", errorClass: errorClassOf(e) });
         }
       }
-      if (want && !want.note) return { transcript, note: null };
+      if (want && !want.note) return { transcript, note: null, blockedHosts };
       let noteText: string;
       try {
         noteText = await callTool("get_note", { file_id: id });
       } catch (e) {
         if (e instanceof AuthError) throw e;
-        return { transcript, note: null, noteError: errorClassOf(e) };
+        noteHost(e);
+        return { transcript, note: null, noteError: errorClassOf(e), blockedHosts };
       }
       const inner = unwrapUntrusted(noteText);
       let note: unknown[] | null = null;
@@ -358,10 +390,18 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
       // SUCCESSFUL response carrying `data_content_error`. That is a failed
       // fetch, not an answer: retry the whole note later, never count it as a
       // check (Codex review of 3a7406e, finding 1).
-      if (note?.some((n) => n !== null && typeof n === "object" && "data_content_error" in (n as object))) {
-        return { transcript, note: null, noteError: "note_content_error" };
+      const failed = note?.find((n) => n !== null && typeof n === "object" && "data_content_error" in (n as object)) as
+        | { data_content_error?: unknown }
+        | undefined;
+      if (failed) {
+        const refused = /host not in allowlist:\s*([a-z0-9.-]+)/i.exec(String(failed.data_content_error ?? ""));
+        if (refused) {
+          noteHost({ host: refused[1]!.toLowerCase() });
+          return { transcript, note: null, noteError: "link_host_not_allowed", blockedHosts };
+        }
+        return { transcript, note: null, noteError: "note_content_error", blockedHosts };
       }
-      return { transcript, note };
+      return { transcript, note, blockedHosts };
     },
     async health() {
       try {

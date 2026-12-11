@@ -42,6 +42,8 @@ export interface PlaudText {
   note: unknown[] | null;
   /** Set when the note was requested and its fetch failed (others are still returned). */
   noteError?: string;
+  /** Hostnames the package refused for linked content (allowlist), never URLs. */
+  blockedHosts?: string[];
 }
 
 export interface SourceStats {
@@ -75,6 +77,8 @@ export class SourceError extends Error {
   constructor(
     message: string,
     readonly errorClass: string,
+    /** A refused hostname (never a URL), for the allowlist hint. */
+    readonly host: string | null = null,
   ) {
     super(message);
   }

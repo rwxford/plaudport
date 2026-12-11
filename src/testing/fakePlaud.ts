@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { childEnv, createPlaudMcpSource } from "../sources/plaudMcp.js";
+import { createPlaudMcpSource, mcpChildEnv } from "../sources/plaudMcp.js";
 import { tempRoot } from "./fixtures.js";
 
 /** Path to the fake server script (P0-PLAN T6). */
@@ -21,6 +21,7 @@ export interface FakeRecording {
   audioFailures?: number;
   textError?: boolean;
   noteError?: boolean;
+  paginationBreaks?: number;
   is_team_file?: boolean;
   artifacts?: Partial<Record<"transcript" | "polish" | "outline" | "highlights" | "note", FakeArtifact | null>>;
 }
@@ -29,6 +30,7 @@ export interface FakeFixture {
   urlTtlSec?: number;
   rateLimitCalls?: number;
   expireFirstUrls?: number;
+  repeatFirstPage?: boolean;
   generate?: { count: number; from: string; perDay?: number };
   recordings?: FakeRecording[];
 }
@@ -73,7 +75,7 @@ export class FakePlaud {
     return {
       command: process.execPath,
       args: [FAKE_SERVER],
-      env: childEnv(parentEnv, { FAKE_PLAUD_DIR: this.dir }),
+      env: { ...mcpChildEnv(["127.0.0.1"], parentEnv), FAKE_PLAUD_DIR: this.dir },
       minSpacingMs: 0,
       backoffBaseMs: 5,
     };

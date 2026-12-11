@@ -66,7 +66,7 @@ async function main(): Promise<void> {
   try {
     const { exitCode } = await runPull(opts, {
       cfg,
-      openSource: () => openMcpSource(cfg, config.requestTimeoutMs),
+      openSource: () => openMcpSource(cfg, config.requestTimeoutMs, config.allowedHosts),
       isAllowedHost,
       revealIds: !config.redactSamples,
     });

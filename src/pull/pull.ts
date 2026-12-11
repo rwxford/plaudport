@@ -5,7 +5,7 @@ import type { PipelineConfig } from "../config.js";
 import { AUDIO, absDir, ledgerPath, META, recordingRelDir, reportsDir } from "../archive/layout.js";
 import { ensureDirDurable } from "../archive/fsx.js";
 import { ArchiveLock } from "../archive/lock.js";
-import { ARTIFACT_FILE, ARTIFACTS, type Artifact, type Manifest } from "../archive/manifest.js";
+import { ARTIFACT_FILE, ARTIFACTS, parseManifest, type Artifact, type Manifest } from "../archive/manifest.js";
 import {
   allocateRev,
   buildMeta,
@@ -14,6 +14,7 @@ import {
   commitManifest,
   completeInterruptedInit,
   initializeRecording,
+  listRecordingDirs,
   readRecording,
   readRevisionFile,
   readRevisionFiles,
@@ -27,7 +28,7 @@ import {
 import { Ledger } from "../ledger/db.js";
 import { sweepArchive, type SweepResult } from "../ledger/sweep.js";
 import { stripSecrets } from "../sources/plaudMcp.js";
-import { AuthError, type PlaudText, type RecordingDetail, type RecordingSource, type RecordingSummary } from "../sources/types.js";
+import { AuthError, SourceError, type PlaudText, type RecordingDetail, type RecordingSource, type RecordingSummary } from "../sources/types.js";
 import { afterComplete, readDiscoveryState, withPending, writeDiscoveryState, type DiscoveryState } from "./discoveryState.js";
 import { DownloadError, downloadToPart } from "./download.js";
 import {
@@ -123,7 +124,7 @@ export interface PullReport {
   comparison?: ReconcileComparison;
   /** --dry-run only: counts and field names, never ids or values. */
   census?: DryRunCensus;
-  /** Audio hosts refused by PLAUD_ALLOWED_HOSTS (hostnames only). */
+  /** Hosts refused by PLAUD_ALLOWED_HOSTS for audio or linked content (hostnames only). */
   blockedHosts: string[];
   /** Ids only when redaction is off. */
   samples?: { defects: string[]; newIds: string[] };
@@ -221,6 +222,11 @@ export interface ReconcileComparison {
   missingByMonth: Record<string, number>;
   /** In the archive, no longer listed by Plaud (e.g. deleted there). */
   archivedNotListed: number;
+  /** Index rows without a manifest plus manifests without an index row. */
+  indexDisagreements: number;
+  /** Recording folders whose manifest cannot be read / is missing: not counted as archived. */
+  unreadableManifests: number;
+  withoutManifest: number;
 }
 
 /**
@@ -238,9 +244,17 @@ async function runCompare(
   log: (l: string) => void,
 ): Promise<{ exitCode: number; report: PullReport }> {
   const root = deps.cfg.archiveRoot;
+  // Membership comes from the MANIFESTS (the authority, FR14c), read-only — a
+  // stale index row must never hide a missing recording, nor a missing row
+  // invent one (Codex review of a76bb6a, F3). The index is only compared.
+  const scan = scanArchiveMembership(root);
+  const archived = scan.ids;
   const ledger = existsSync(ledgerPath(root)) ? new Ledger(ledgerPath(root), { readonly: true }) : null;
-  const archived = ledger?.allIds() ?? new Set<string>();
+  const indexed = ledger?.allIds() ?? new Set<string>();
   ledger?.close();
+  let indexDisagreements = 0;
+  for (const id of indexed) if (!archived.has(id)) indexDisagreements++;
+  for (const id of archived) if (!indexed.has(id)) indexDisagreements++;
   const window = { from: EPOCH, to: addDays(day(now()), 1) };
   report.run.window = window;
   const cmp: ReconcileComparison = {
@@ -250,12 +264,14 @@ async function runCompare(
     missingInScope: 0,
     missingByMonth: {},
     archivedNotListed: 0,
+    indexDisagreements,
+    unreadableManifests: scan.unreadable,
+    withoutManifest: scan.withoutManifest,
   };
   const listed = new Set<string>();
   const source = await deps.openSource();
   try {
-    for (let page = 1; ; page++) {
-      const items = await source.list(window, { page, pageSize: PAGE_SIZE });
+    for await (const items of listPages(source, window)) {
       report.pages++;
       report.listed += items.length;
       for (const it of items) {
@@ -263,11 +279,14 @@ async function runCompare(
         listed.add(it.id);
         if (archived.has(it.id)) continue;
         cmp.missing++;
-        const mo = it.startAt.slice(0, 7);
+        // Days are LOCAL, like the MCP's own date filter (PRD §4): a
+        // recording at 00:30 local time on the 15th is in --since <15th>
+        // whatever its UTC date (Codex review of a76bb6a, F7).
+        const ymd = localYmd(it.startAt);
+        const mo = ymd.slice(0, 7);
         cmp.missingByMonth[mo] = (cmp.missingByMonth[mo] ?? 0) + 1;
-        if (!opts.since || it.startAt.slice(0, 10) >= opts.since) cmp.missingInScope++;
+        if (!opts.since || ymd >= opts.since) cmp.missingInScope++;
       }
-      if (items.length < PAGE_SIZE) break;
     }
     for (const id of archived) if (!listed.has(id)) cmp.archivedNotListed++;
     report.comparison = cmp;
@@ -294,7 +313,77 @@ async function runCompare(
   );
   if (c.missing) log(`  missing by month: ${Object.entries(c.missingByMonth).sort().map(([m, n]) => `${m} ${n}`).join(", ")}`);
   log(`  in the archive but no longer listed by Plaud: ${c.archivedNotListed}`);
+  if (c.unreadableManifests || c.withoutManifest) {
+    log(`  recording folders not counted as archived: ${c.unreadableManifests} unreadable manifest(s), ${c.withoutManifest} without a manifest`);
+  }
+  if (c.indexDisagreements) {
+    log(`  warning: the index disagrees with the archive for ${c.indexDisagreements} recording(s); the manifests were used. Run \`plaudport index rebuild\`.`);
+  }
   return { exitCode: c.missingInScope > 0 ? EXIT.defects : EXIT.ok, report };
+}
+
+/** YYYY-MM-DD in this process's local time zone (the MCP child shares it). */
+export function localYmd(iso: string): string {
+  const d = new Date(iso);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/**
+ * Which recordings the archive holds, from a READ-ONLY scan of the manifests.
+ * A folder whose manifest is missing or unreadable is not counted as archived.
+ */
+export function scanArchiveMembership(root: string): { ids: Set<string>; unreadable: number; withoutManifest: number } {
+  const ids = new Set<string>();
+  let unreadable = 0;
+  let withoutManifest = 0;
+  for (const rel of listRecordingDirs(root)) {
+    const mp = join(absDir(root, rel), "manifest.json");
+    if (!existsSync(mp)) {
+      withoutManifest++;
+      continue;
+    }
+    try {
+      ids.add(parseManifest(readFileSync(mp, "utf8")).id);
+    } catch {
+      unreadable++;
+    }
+  }
+  return { ids, unreadable, withoutManifest };
+}
+
+/** Far beyond any real library (100 per page); reaching it is an error, not "done". */
+export const MAX_LIST_PAGES = 10_000;
+
+/**
+ * Every page of a listing, newest-first, with two guards (Codex review of
+ * a76bb6a, F6): a FULL page that brings no recording this listing has not seen
+ * means the source is repeating itself, and reaching the page cap means the
+ * listing never ended. Both throw, so no caller can treat a stalled or capped
+ * listing as complete. Overlapping pages that still add something are fine.
+ */
+export async function* listPages(
+  source: Pick<RecordingSource, "list">,
+  window: { from: string; to: string },
+  maxPages: number = MAX_LIST_PAGES,
+): AsyncGenerator<RecordingSummary[]> {
+  const seen = new Set<string>();
+  for (let page = 1; ; page++) {
+    if (page > maxPages) throw new SourceError(`listing did not end within ${maxPages} pages`, "listing_cap");
+    const items = await source.list(window, { page, pageSize: PAGE_SIZE });
+    let fresh = 0;
+    for (const it of items) {
+      if (!seen.has(it.id)) {
+        seen.add(it.id);
+        fresh++;
+      }
+    }
+    if (items.length >= PAGE_SIZE && fresh === 0) {
+      throw new SourceError(`listing stalled: page ${page} repeated recordings already listed`, "listing_stalled");
+    }
+    yield items;
+    if (items.length < PAGE_SIZE) return;
+  }
 }
 
 /** Which Plaud artifacts does a text fetch show as present / final-empty? */
@@ -378,8 +467,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     const seen = new Set<string>();
     const census: DryRunCensus = { distinct: 0, duplicates: 0, byYear: {}, byMonth: {}, fields: {}, flags: {}, durationMs: 0, newDurationMs: 0, estimatedNewAudioBytes: null };
     try {
-      for (let page = 1; ; page++) {
-        const items = await source.list(window, { page, pageSize: PAGE_SIZE });
+      for await (const items of listPages(source, window)) {
         report.pages++;
         report.listed += items.length;
         for (const it of items) {
@@ -406,7 +494,6 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
             }
           }
         }
-        if (items.length < PAGE_SIZE) break;
       }
       census.distinct = seen.size;
       if (rate?.b && rate.d) census.estimatedNewAudioBytes = Math.round((rate.b / rate.d) * census.newDurationMs);
@@ -454,6 +541,11 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     // --- 0b. startup reconcile --------------------------------------------------
     const sw = sweepArchive(root, ledger, lock, { now: t0 });
     report.sweep = { ...sw, corrupt: sw.corrupt.length, fellBack: sw.fellBack.length, orphaned: sw.orphaned.length };
+    // Ids whose folder exists but is orphaned or corrupt: discovery must never
+    // initialize them anywhere else (e.g. after Plaud moves start_at into
+    // another month), or the same recording would be downloaded twice
+    // (Codex review of a76bb6a, F5). The dir name IS the recording id.
+    const quarantined = new Set([...sw.orphaned, ...sw.corrupt].map((rel) => rel.split("/").pop()!));
     if (sw.orphaned.length) {
       log(
         `warning: ${sw.orphaned.length} recording folder(s) have audio or revisions but no manifest.json (e.g. a partial restore). ` +
@@ -497,8 +589,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     let listedMax: string | null = null;
 
     // --- 2. discovery, manifest-first ----------------------------------------------
-    for (let page = 1; page < 100_000; page++) {
-      const items = await source.list(window, { page, pageSize: PAGE_SIZE });
+    for await (const items of listPages(source, window)) {
       report.pages++;
       report.listed += items.length;
       for (const it of items) {
@@ -509,16 +600,16 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
           defectIds.push(it.id);
           ledger.addDefect(runId, it.id, it.startAt, it.createdAt, t0.toISOString());
         }
-        const outcome = discover(root, ledger, it, now());
+        const outcome = discover(root, ledger, it, now(), quarantined);
         if (outcome === "corrupt" || outcome === "orphaned") report.corrupt++;
         else if (outcome === "initialized") {
           report.newIds++;
           newIdList.push(it.id);
         } else report.adopted++;
       }
-      if (items.length < PAGE_SIZE) break;
     }
-    // The listing ran to the end: only now does the window's base advance.
+    // The listing ran to the end (listPages throws on a stall or the page cap,
+    // leaving the pending range for the next run): only now does the base advance.
     writeDiscoveryState(root, afterComplete(state, window, listedMax));
     if (report.defects) log(`WARN discovery defect: ${report.defects} recording(s) in Plaud were missing from the ledger (FR1d); now archived`);
 
@@ -613,6 +704,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
           continue;
         }
         const seen = observe(t);
+        for (const h of t.blockedHosts ?? []) if (!report.blockedHosts.includes(h)) report.blockedHosts.push(h);
         const failedPieces = [...t.transcript.filter((b) => b.status === "error").map((b) => b.errorClass ?? "text_error"), ...(t.noteError ? [t.noteError] : [])];
         if (failedPieces.length) {
           // Some pieces failed; the rest are still saved below.
@@ -692,7 +784,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
   }
 
   for (const h of report.blockedHosts) {
-    log(`audio host ${h} is not in PLAUD_ALLOWED_HOSTS — add it to .env deliberately if it is Plaud's storage, then pull again`);
+    log(`host ${h} (Plaud audio or linked note/transcript content) is not in PLAUD_ALLOWED_HOSTS — add it to .env deliberately if it is Plaud's storage, then pull again`);
   }
   log(
     `${kind}: listed ${report.listed} (${report.pages} page(s)), new ${report.newIds}, ` +
@@ -738,8 +830,15 @@ function readReconciled(dir: string, at: Date): ReadResult {
 }
 
 /** §6 step 0 for one listed item. */
-function discover(root: string, ledger: Ledger, it: RecordingSummary, at: Date): "initialized" | "adopted" | "corrupt" | "orphaned" {
+function discover(
+  root: string,
+  ledger: Ledger,
+  it: RecordingSummary,
+  at: Date,
+  quarantined: ReadonlySet<string> = new Set(),
+): "initialized" | "adopted" | "corrupt" | "orphaned" {
   const row = ledger.get(it.id);
+  if (!row && quarantined.has(it.id)) return "orphaned"; // its folder exists elsewhere; never a second copy
   const rel = row?.dir ?? recordingRelDir(it.id, it.startAt);
   const dir = absDir(root, rel);
   const facts = { id: it.id, startAt: it.startAt, createdAt: it.createdAt, durationMs: it.durationMs, name: it.name, serialNumber: it.serialNumber };

@@ -720,3 +720,168 @@ test("--reconcile --compare-only lists everything, writes nothing, and labels a 
   assert.equal((l.db.prepare("SELECT COUNT(*) n FROM defects").get() as { n: number }).n, 0);
   l.close();
 });
+
+// --- Codex review of a76bb6a ------------------------------------------------------------
+
+test("[codex a76bb6a F1] a linked-content host refused by the allowlist is surfaced and the note retried, not dropped", async () => {
+  const refused = [{ data_type: "auto_sum_note", data_content: null, data_content_error: "safe-fetch: host not in allowlist: notes.example.com" }];
+  const r = fakeRecording(1, "2026-11-04T09:00:00", { artifacts: { ...fullArtifacts(), note: { items: refused } } });
+  const h = harness({ recordings: [r] });
+  const res = await h.pull({ since: "2026-11-01" });
+  assert.deepEqual(res.report.blockedHosts, ["notes.example.com"]);
+  assert.equal(res.report.errors.link_host_not_allowed, 1);
+  assert.equal(h.row(r.id).arts.note, "pending");
+  assert.ok(h.lines.some((l) => /host notes\.example\.com .* not in PLAUD_ALLOWED_HOSTS/.test(l)));
+});
+
+test("[codex a76bb6a F2] a transcript whose later pages fail is never saved as complete; a later full fetch is archived", async () => {
+  const long = Array.from({ length: 1200 }, (_, i) => ({ speaker: "S", content: `line ${i}` })); // 3 pages of 500
+  const r = fakeRecording(1, "2026-11-04T09:00:00", {
+    paginationBreaks: 1,
+    artifacts: { ...fullArtifacts(), transcript: { items: long } },
+  });
+  const h = harness({ recordings: [r] });
+  const first = await h.pull({ since: "2026-11-01" });
+  assert.equal(first.report.errors.incomplete_pagination, 1);
+  assert.equal(h.row(r.id).arts.transcript, "pending", "a partial transcript is never marked present");
+  assert.equal(h.row(r.id).arts.note, "present", "the other artifacts were saved");
+  assert.equal(h.manifest(r.id).rev.artifacts["plaud/transcript.json"], undefined);
+  await h.pull({}, new Date(T.getTime() + 3600_000));
+  const m = h.manifest(r.id);
+  assert.equal(h.row(r.id).arts.transcript, "present");
+  assert.equal(JSON.parse(readFileSync(join(m.dir, m.rev.rev, "plaud", "transcript.json"), "utf8")).length, 1200, "all pages");
+});
+
+test("[codex a76bb6a F4] an unreadable manifest isolates that recording; pull and index rebuild carry on with the rest", async () => {
+  const bad = fakeRecording(1, "2026-11-03T09:00:00");
+  const good = fakeRecording(2, "2026-11-04T09:00:00", { artifacts: { ...fullArtifacts(), note: { after: 1, items: [{ data_content: "late" }] } } });
+  const h = harness({ recordings: [bad, good] });
+  await h.pull({ since: "2026-11-01" });
+  const { dir } = h.manifest(bad.id);
+  rmSync(join(dir, "manifest.json"));
+  mkdirSync(join(dir, "manifest.json")); // readFileSync → EISDIR
+  const before = readdirSync(dir).sort();
+  const res = await h.pull({}, new Date(T.getTime() + 3600_000));
+  assert.equal(res.exitCode, EXIT.ok, "the pull did not stop");
+  assert.equal(res.report.sweep.corrupt, 1);
+  assert.equal(h.row(bad.id).row, undefined, "excluded from the derived index");
+  assert.equal(h.row(good.id).arts.note, "present", "the healthy recording was still processed");
+  assert.deepEqual(readdirSync(dir).sort(), before, "the damaged recording's files are preserved");
+  const lock = ArchiveLock.tryAcquire(h.root)!;
+  const l = new Ledger(ledgerPath(h.root));
+  const rb = rebuildIndex(h.root, l, lock, new Date(T.getTime() + 7200_000));
+  l.close();
+  lock.release();
+  assert.equal(rb.corrupt.length, 1);
+  assert.equal(h.row(good.id).row?.audio_state, "audio_ok", "rebuild indexed the healthy one");
+});
+
+test("[codex a76bb6a F5] an orphan whose start_at moves to another month is never downloaded into a second folder", async () => {
+  const r = fakeRecording(1, "2026-10-31T23:00:00");
+  const h = harness({ recordings: [r] });
+  await h.pull({ since: "2026-10-01" });
+  const { dir } = h.manifest(r.id);
+  assert.match(dir, /2026[/\\]10[/\\]/);
+  const audioBefore = readFileSync(join(dir, "audio.mp3"));
+  rmSync(join(dir, "manifest.json")); // e.g. a partial restore: now an orphan
+  h.fake.set({ recordings: [{ ...r, start_at: "2026-11-01T01:00:00" }] }); // Plaud moves it into November
+  const getFileBefore = h.fake.state().calls.get_file ?? 0;
+  const res = await h.pull({ since: "2026-10-01" }, new Date(T.getTime() + 3600_000));
+  assert.equal(res.report.sweep.orphaned, 1);
+  assert.equal(res.report.newIds, 0, "not initialized again");
+  assert.equal(existsSync(join(h.root, "2026", "11", r.id)), false, "no second folder");
+  assert.equal(h.fake.state().calls.get_file ?? 0, getFileBefore, "no second download");
+  assert.deepEqual(readFileSync(join(dir, "audio.mp3")), audioBefore, "the original audio is intact");
+});
+
+import { listPages } from "./pull.js";
+import { readDiscoveryState } from "./discoveryState.js";
+
+test("[codex a76bb6a F6] listPages: overlap that progresses completes; a repeated full page or the cap is an error", async () => {
+  const mk = (n: number) => ({ id: `of_x${n}`, name: null, startAt: "2026-11-01T00:00:00.000Z", createdAt: "2026-11-01T00:00:00.000Z", durationMs: 1, serialNumber: null, raw: {} });
+  const total = 250;
+  // Each page re-sends the last 10 of the previous one (legitimate overlap).
+  const overlapping = { list: async (_w: unknown, p: { page: number }) => Array.from({ length: 100 }, (_, i) => (p.page - 1) * 90 + i).filter((n) => n < total).map(mk) };
+  const ids = new Set<string>();
+  for await (const page of listPages(overlapping, { from: "a", to: "b" })) for (const it of page) ids.add(it.id);
+  assert.equal(ids.size, total);
+  const repeating = { list: async () => Array.from({ length: 100 }, (_, i) => mk(i)) };
+  await assert.rejects(async () => { for await (const _ of listPages(repeating, { from: "a", to: "b" })) void _; }, /listing stalled/);
+  const endless = { list: async (_w: unknown, p: { page: number }) => Array.from({ length: 100 }, (_, i) => mk(p.page * 1000 + i)) };
+  await assert.rejects(async () => { for await (const _ of listPages(endless, { from: "a", to: "b" }, 3)) void _; }, /did not end within 3 pages/);
+});
+
+test("[codex a76bb6a F6] a stalled source stops promptly, gives no clean comparison, and leaves discovery pending", async () => {
+  const recs = Array.from({ length: 150 }, (_, i) => fakeRecording(i + 1, new Date(Date.UTC(2026, 9, 1) + i * 3600_000).toISOString().replace(".000Z", "")));
+  const h = harness({ recordings: recs, repeatFirstPage: true });
+  const cmp = await h.pull({ reconcile: true, compareOnly: true });
+  assert.equal(cmp.exitCode, EXIT.error, "no clean (or any) comparison from a stalled listing");
+  assert.equal(cmp.report.comparison, undefined);
+  assert.ok(cmp.report.pages <= 2, "stopped promptly");
+  const dry = await h.pull({ all: true, dryRun: true });
+  assert.equal(dry.exitCode, EXIT.error);
+  const pull = await h.pull({ all: true });
+  assert.equal(pull.exitCode, EXIT.error);
+  assert.deepEqual(readDiscoveryState(h.root)?.pending, { from: "1970-01-01", to: "2026-11-06" }, "the range stays pending");
+  h.fake.set({ recordings: recs }); // the source recovers
+  const next = await h.pull({}, new Date(T.getTime() + 3600_000)); // an ORDINARY pull resumes it
+  assert.equal(next.report.run.window?.from, "1970-01-01");
+  assert.equal(next.report.newIds, 150 - pull.report.newIds);
+  assert.equal(readDiscoveryState(h.root)?.pending, null);
+});
+
+test("[codex a76bb6a F3] compare-only uses the manifests, not a stale index, and changes nothing", async () => {
+  const a = fakeRecording(1, "2026-11-03T09:00:00");
+  const b = fakeRecording(2, "2026-11-04T09:00:00");
+  const h = harness({ recordings: [a, b] });
+  await h.pull({ since: "2026-11-01" });
+  const snapshot = () => {
+    const l = new Ledger(ledgerPath(h.root), { readonly: true });
+    try {
+      return { rows: [...l.allIds()].sort(), dirs: readdirSync(join(h.root, "2026", "11")).sort() };
+    } finally {
+      l.close();
+    }
+  };
+  // Stale row: a's folder is gone but its index row remains.
+  rmSync(h.manifest(a.id).dir, { recursive: true });
+  const stale = snapshot();
+  const r1 = await h.pull({ reconcile: true, compareOnly: true }, new Date(T.getTime() + 3600_000));
+  assert.equal(r1.exitCode, EXIT.defects, "a missing recording is never masked by its stale row");
+  assert.equal(r1.report.comparison?.missing, 1);
+  assert.equal(r1.report.comparison?.indexDisagreements, 1);
+  assert.deepEqual(snapshot(), stale, "archive and index untouched");
+  // Inverse: b's manifest is valid but its index row is gone.
+  const l = new Ledger(ledgerPath(h.root));
+  l.remove(b.id);
+  l.close();
+  await h.pull({ since: "2026-11-01" }, new Date(T.getTime() + 7200_000)); // restores a; the sweep re-derives b's row…
+  const l2 = new Ledger(ledgerPath(h.root));
+  l2.remove(b.id); // …so remove it again, without a pull afterwards
+  l2.close();
+  const inverse = snapshot();
+  const r2 = await h.pull({ reconcile: true, compareOnly: true }, new Date(T.getTime() + 9000_000));
+  assert.equal(r2.exitCode, EXIT.ok, "a valid manifest counts as archived even without its index row");
+  assert.equal(r2.report.comparison?.missing, 0);
+  assert.equal(r2.report.comparison?.indexDisagreements, 1);
+  assert.deepEqual(snapshot(), inverse, "archive and index untouched");
+});
+
+test("[codex a76bb6a F7] compare-only --since uses the local day boundary (TZ=Asia/Tokyo)", async () => {
+  const prevTz = process.env.TZ;
+  process.env.TZ = "Asia/Tokyo";
+  try {
+    // 2026-11-14T15:30Z is 00:30 on 2026-11-15 in Tokyo; never archived.
+    const edge = fakeRecording(1, "2026-11-14T15:30:00");
+    const archivedOne = fakeRecording(2, "2026-11-20T09:00:00");
+    const h = harness({ recordings: [archivedOne] });
+    await h.pull({ since: "2026-11-15" }, new Date("2026-11-21T00:00:00Z"));
+    h.fake.set({ recordings: [edge, archivedOne] });
+    const res = await h.pull({ reconcile: true, compareOnly: true, since: "2026-11-15" }, new Date("2026-11-21T01:00:00Z"));
+    assert.equal(res.report.comparison?.missingInScope, 1, "in scope by its local (MCP) day");
+    assert.equal(res.exitCode, EXIT.defects);
+  } finally {
+    if (prevTz === undefined) delete process.env.TZ;
+    else process.env.TZ = prevTz;
+  }
+});

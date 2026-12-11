@@ -15,6 +15,7 @@
  *   "urlTtlSec": 86400,               // presigned URL lifetime
  *   "rateLimitCalls": 0,              // the next N tool calls answer 429 (counted down in state)
  *   "expireFirstUrls": 0,             // the first N presigned URLs handed out are already expired
+ *   "repeatFirstPage": false,         // list_files answers page 1 for every page (a stalled source)
  *   "generate": { "count": 600, "from": "2025-01-01", "perDay": 3 },   // bulk mode (> 500)
  *   "recordings": [{
  *     "id": "of_fake…", "name": "…", "start_at": "ISO", "created_at": "ISO", "duration": 60000,
@@ -22,6 +23,7 @@
  *     "audioFailures": 0,             // the first N audio GETs answer 500
  *     "textError": false,             // every transcript/note fetch fails (a non-retryable API error)
  *     "noteError": false,             // only get_note fails (e.g. linked note content that will not load)
+ *     "paginationBreaks": 0,          // the first N continuation (cursor) requests answer "not available"
  *     "artifacts": {                  // each appears independently after its own N checks
  *       "transcript": { "after": 0, "items": [...] } | null,   // null = never
  *       "polish":     { "after": 0, "items": [...] } | null,
@@ -164,7 +166,8 @@ server.registerTool(
     const items = visible()
       .filter((r) => (!date_from || day(r.start_at) >= date_from) && (!date_to || day(r.start_at) <= date_to))
       .sort((a, b) => (a.start_at < b.start_at ? 1 : -1));
-    const slice = items.slice((page - 1) * page_size, page * page_size);
+    const p = fixture.repeatFirstPage ? 1 : page;
+    const slice = items.slice((p - 1) * page_size, p * page_size);
     const data = slice.map(({ id, name, start_at, created_at, duration, is_team_file }) => ({ id, name, start_at, created_at, duration, serial_number: null, is_team_file: !!is_team_file }));
     return text(wrap(JSON.stringify({ data, total: items.length }, null, 2)));
   },
@@ -200,6 +203,11 @@ server.registerTool(
     const rec = byId(file_id);
     if (!rec || rec.textError) return err("Failed to get transcript: API error: 404 Not Found");
     const b = block ?? "transaction";
+    if (cursor && (state.paginationBreaksUsed?.[rec.id] ?? 0) < (rec.paginationBreaks ?? 0)) {
+      state.paginationBreaksUsed = { ...(state.paginationBreaksUsed ?? {}), [rec.id]: (state.paginationBreaksUsed?.[rec.id] ?? 0) + 1 };
+      save();
+      return text(`Block "${b}" not available for this recording. Available blocks: (none).`);
+    }
     // Only the first page of a block counts as a "check" of that artifact.
     const a = cursor ? rec.artifacts?.[BLOCK_OF[b]] : ready(rec, BLOCK_OF[b]);
     if (!a) return text(`Block "${b}" not available for this recording. Available blocks: (none).`);
@@ -234,8 +242,14 @@ server.registerTool("get_current_user", {}, async () => {
   const g = gate("get_current_user");
   if (g) return g;
   // Echo how we were spawned so tests can prove the adapter's env hygiene.
-  const leaked = Object.keys(process.env).filter((k) => /^PLAUD_/.test(k) && k !== "PLAUD_TELEMETRY_DISABLED");
-  return text(JSON.stringify({ id: "user_fake", nickname: "Synthetic", telemetryDisabled: process.env.PLAUD_TELEMETRY_DISABLED ?? null, leakedPlaudEnv: leaked }));
+  const expected = new Set(["PLAUD_TELEMETRY_DISABLED", "PLAUD_DATA_LINK_ALLOWED_HOSTS"]);
+  const leaked = Object.keys(process.env).filter((k) => /^PLAUD_/.test(k) && !expected.has(k));
+  return text(JSON.stringify({
+    id: "user_fake", nickname: "Synthetic",
+    telemetryDisabled: process.env.PLAUD_TELEMETRY_DISABLED ?? null,
+    dataLinkAllowedHosts: process.env.PLAUD_DATA_LINK_ALLOWED_HOSTS ?? null,
+    leakedPlaudEnv: leaked,
+  }));
 });
 
 server.registerTool("login", {}, async () => text("Already logged in."));

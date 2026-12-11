@@ -14,7 +14,7 @@ if (check !== "g3b" || (step !== "start" && step !== "finish") || rest.length) {
 }
 const cfg = requirePipelineConfig();
 try {
-  const src = await openMcpSource(cfg, config.requestTimeoutMs);
+  const src = await openMcpSource(cfg, config.requestTimeoutMs, config.allowedHosts);
   try {
     if (step === "start") {
       const r = await g3bStart(cfg.archiveRoot, src);

@@ -9,7 +9,7 @@ import { openMcpSource, SetupError } from "./pipelineRuntime.js";
 
 const cfg = requirePipelineConfig();
 try {
-  const src = await openMcpSource(cfg, config.requestTimeoutMs);
+  const src = await openMcpSource(cfg, config.requestTimeoutMs, config.allowedHosts);
   try {
     console.log("Opening Plaud's sign-in in your browser (waits up to 2 minutes)…");
     const text = await src.callTool("login", {}, 150_000);

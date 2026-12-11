@@ -131,3 +131,52 @@ test("stripSecrets also drops any signed-URL string value", () => {
     list: ["ok"],
   });
 });
+
+// --- Codex review of a76bb6a ----------------------------------------------------------
+import { mkdirSync as mkdirSyncF1, writeFileSync as writeFileSyncF1 } from "node:fs";
+import { join as joinF1 } from "node:path";
+import { parsePipelineSettings } from "../config.js";
+import { openMcpSource } from "../pipelineRuntime.js";
+import { FAKE_SERVER } from "../testing/fakePlaud.js";
+import { tempRoot } from "../testing/fixtures.js";
+import { mcpChildEnv } from "./plaudMcp.js";
+
+test("[codex a76bb6a F1] the MCP child gets PlaudPort's host allowlist as its linked-content filter, and still no secrets", async () => {
+  const env = mcpChildEnv(["API.plaud.ai", " prod-plaud-content-storage.s3-accelerate.amazonaws.com "], {
+    PATH: "/bin", HOME: "/h", PLAUD_API_BASE: "https://x", PLAUD_TOKEN: "t", PLAUD_DATA_LINK_ALLOW_INSECURE: "1",
+  });
+  assert.equal(env.PLAUD_DATA_LINK_ALLOWED_HOSTS, "api.plaud.ai,prod-plaud-content-storage.s3-accelerate.amazonaws.com");
+  assert.equal(env.PLAUD_DATA_LINK_ALLOW_INSECURE, undefined, "never passed through");
+  assert.equal(env.PLAUD_API_BASE, undefined);
+  assert.equal(env.PLAUD_TOKEN, undefined);
+  assert.throws(() => mcpChildEnv([]), /non-empty/);
+
+  // The production wiring (as `pull` opens it), observed from inside the spawned child.
+  const cwd = tempRoot("cwd");
+  mkdirSyncF1(joinF1(cwd, "data", "demo", "fake-plaud"), { recursive: true });
+  writeFileSyncF1(joinF1(cwd, "data", "demo", "fake-plaud", "fixture.json"), JSON.stringify({ recordings: [] }));
+  const p = parsePipelineSettings({ PLAUDPORT_MCP_ENTRY: FAKE_SERVER });
+  assert.ok(p.ok);
+  const prevCwd = process.cwd();
+  const prev = { base: process.env.PLAUD_API_BASE, insecure: process.env.PLAUD_DATA_LINK_ALLOW_INSECURE };
+  process.env.PLAUD_API_BASE = "https://leak.example";
+  process.env.PLAUD_DATA_LINK_ALLOW_INSECURE = "1";
+  process.chdir(cwd);
+  try {
+    const src = await openMcpSource(p.ok ? p.config : (null as never), 30_000, ["a.example", "b.example"]);
+    try {
+      const who = JSON.parse(await src.callTool("get_current_user", {}));
+      assert.equal(who.dataLinkAllowedHosts, "a.example,b.example");
+      assert.equal(who.telemetryDisabled, "1");
+      assert.deepEqual(who.leakedPlaudEnv, [], "no API base, credentials or insecure override reach the child");
+    } finally {
+      await src.close();
+    }
+  } finally {
+    process.chdir(prevCwd);
+    if (prev.base === undefined) delete process.env.PLAUD_API_BASE;
+    else process.env.PLAUD_API_BASE = prev.base;
+    if (prev.insecure === undefined) delete process.env.PLAUD_DATA_LINK_ALLOW_INSECURE;
+    else process.env.PLAUD_DATA_LINK_ALLOW_INSECURE = prev.insecure;
+  }
+});

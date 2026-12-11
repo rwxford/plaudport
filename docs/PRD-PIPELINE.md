@@ -1,6 +1,6 @@
 # PRD — Plaud as Capture Device, Everything Else Local ("PlaudPort v2")
 
-**Status:** v13, approved · P0 **implemented; live-account gate pending** (`P0-GATE.md`) · **Owner:** Ross Weatherford (rwxford) ·
+**Status:** v14, approved · P0 **implemented; live-account gate pending** (`P0-GATE.md`) · **Owner:** Ross Weatherford (rwxford) ·
 **Priority:** primary. Supersedes `PRD-SHARE-IMPORT.md` as the main line of work;
 share import and the upload path (`UPLOAD-API.md`) become sub-features of this one.
 
@@ -27,6 +27,7 @@ share import and the upload path (`UPLOAD-API.md`) become sub-features of this o
 | v11 | 2026-12-09 | §4 records Plaud 4.0 facts from the first live runs: presigned audio is served from `prod-plaud-content-storage.s3-accelerate.amazonaws.com` (default allowlist updated); `@plaud-ai/mcp` 0.3.15–0.3.18 add a V2 recording service and call P0's tools legacy; listing items gain `is_team_file` and `contributed_at` | P0 live gate (owner); see `P0-GATE.md` |
 | v12 | 2026-12-09 | FR1a: the overlap window reaches back from the newest recording seen by a **completed** listing, and an unfinished listing's range is resumed by the next ordinary pull (an interrupted newest-first listing must not advance the window past recordings it never reached) | Private review of PR #12 at `95fcf41`, finding 1 |
 | v13 | 2026-12-10 | FR14b: a recording dir without a manifest is an *interrupted initialization* only if it holds nothing but initialization debris; one with audio or later revisions is an **orphaned established recording**, never modified or deleted, reported and not indexed. FR1b: a failed artifact fetch is not a check; each artifact is fetched and saved independently, and an artifact never successfully fetched does not age out | Private re-review of PR #12 at `26b65cb`, findings 1–2 |
+| v14 | 2026-12-11 | §4: the package fetches `data_link` bodies itself and filters their hosts only when `PLAUD_DATA_LINK_ALLOWED_HOSTS` is set; PlaudPort passes its validated allowlist (NFR2). FR1a/FR1d: a listing that repeats a full page or never ends is an error, never a completed listing; compare-only membership comes from a read-only manifest scan and its `--since` uses the MCP's local day | Codex review of PR #12 at `a76bb6a`, findings 1, 3, 6, 7 |
 
 **Review process.** Each revision is reviewed by a model other than the one
 drafting it (Codex), working from the committed document rather than the
@@ -138,7 +139,12 @@ Phase 2, still blocked on a credential).
   highlights block says so explicitly). It reads `PLAUD_API_BASE` and other
   `PLAUD_*` variables from its environment — names PlaudPort's own `.env`
   also uses — so the adapter spawns it with a minimal environment. It sends
-  telemetry unless `PLAUD_TELEMETRY_DISABLED` is set; PlaudPort always sets it.
+  telemetry unless `PLAUD_TELEMETRY_DISABLED` is set; PlaudPort always sets it. It
+  fetches the bodies behind `data_link` (long notes and transcripts) itself,
+  and filters their hosts only when `PLAUD_DATA_LINK_ALLOWED_HOSTS` is set:
+  PlaudPort passes its own validated `PLAUD_ALLOWED_HOSTS` list there, so
+  linked content obeys the same outbound allowlist as audio (NFR2), and a
+  refused host is reported to the owner.
 - **Plaud 4.0** (observed 2026-12-09). `get_file`'s presigned audio is served
   from `prod-plaud-content-storage.s3-accelerate.amazonaws.com`. `list_files`
   items carry two new fields, `is_team_file` and `contributed_at`.
