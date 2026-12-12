@@ -6,7 +6,7 @@ Milestone P0 of [`PRD-PIPELINE.md`](PRD-PIPELINE.md) §9; checklist from
 never recording ids, titles or transcript text. A check not yet run is
 **pending**, with who runs it; a simulated check never stands in for a live one.
 
-**Status: automated checks pass; every live-account check is pending (owner).**
+**Status: automated checks pass. Live-account: G1 provisional; G1a, G2, G3b, G4, G5, G7 pass; G1c and G6 pass on the archived range (2026-11-15 onward) with the full library pending storage (owner).**
 
 | # | Check | Class | Status | Evidence |
 |---|---|---|---|---|
@@ -16,7 +16,7 @@ never recording ids, titles or transcript text. A check not yet run is
 | G2 | Dense day (≥ 10): `pull --since D --until D --dry-run` = web count for D | b | **pass** (2026-12-11, owner) | D = 2026-12-07: listing **11** (1 page, 0 duplicates, 4.6 h recorded) vs Plaud web **11** across all folders (10 in Recordings, 1 in Personal; owner via Claude in Chrome, read-only), durations totalling 4 h 34 m; no recordings near the day boundary. The owner's first manual count (8) missed three because the web Recordings list is not reliably date-sorted (three Dec 7 items sat at the bottom of its 1,023 rows) and one was in Personal. |
 | G3 | Expired URL. (a) `PLAUDPORT_DEBUG_URL_AGE_HOURS=25` → refresh, attempts 0; (b) a real URL kept past 24 h → storage refuses it (403) → a refreshed URL downloads the archived bytes | a + b | **(a) pass** (`pull.test.ts`: forced age and a real 403 from the fake; the helper itself: `gate/g3b.test.ts`) · **(b) pass** (owner, 2026-12-11) | (b) `gate g3b finish`: kept URL age 24.7 h · expired URL **refused by storage (HTTP 403)** · refreshed URL **downloaded** · sha256 **matches** the archived audio → **G3b PASS** |
 | G4 | Transcript-less recording lands `plaud_text_pending` and later resolves | b | **pass** (2026-12-10 → 12-11, owner) | 2026-12-10 first pull: transcript pending on 16 of 151; 2026-12-11 ordinary pull: pending on **4 of 155** — the others' transcripts were collected on later pulls (text +18 artifacts, 3 bundles resolved that run) |
-| G5 | Late-synced recording (device offline a day) discovered by the overlap window | b | **(a) pass** on the fake · **(b) pending** — owner, needs one day | created − start: — h (from `report --lag`) |
+| G5 | Late-synced recording discovered by the overlap window (criterion amended 2026-12-12, owner — see note below) | b | **(a) pass** on the fake · **(b) pass** (2026-12-12, owner) | One of the owner's offline test recordings was **absent** from an ordinary `pull` (no `--since`) run ~27.6 h after it started, although that same listing already contained **2** recordings from the same day that started *after* it. The next ordinary `pull`, 17 min later, discovered it (new 2, audio 2/2 ok) **27.9 h** after it started, inside the 14-day overlap window. A high-water-mark cursor (FR1a) would have skipped it: newer recordings had already been seen. Evidence from the ledger's `sync_lag_samples` (`start_at`, `first_seen_at`); `first_seen_at` is carried in the manifest from the first listing that saw the id, so a later run does not reset it. |
 | G6 | `pull --reconcile` reports 0 defects after G1 | b | **bounded pass on `6416ec7`** (compare-only unchanged since); full-library pending storage — owner. While the archive covers only 2026-11-15 onward (storage), run `pull --reconcile --compare-only --since 2026-11-15`: it writes nothing and is recorded as a **bounded** comparison, not a full-library reconciliation (a plain `--reconcile` would download every pre-11-15 recording). The full-library G6 stays pending until storage allows the backfill. | **Bounded rerun 2026-12-11 on head `6416ec7` (owner): pass** — right after an ordinary pull (2 new December recordings archived): 1,123 in Plaud, 157 archived (all verify) · **0 missing in scope** · 966 outside it by choice · **0** archived-but-no-longer-listed. (A compare run immediately after the pull stopped with `listing failed (rate_limited)` and gave no result, as designed; the rerun a minute later passed. A compare before that pull correctly reported the 2 not-yet-pulled recordings.) Compare-only code is unchanged after `6416ec7`. **Earlier evidence for `fa6ee32` (kept as recorded):** bounded rerun 2026-12-11 (owner): pass — 1,121 in Plaud, 155 archived · **0 missing in scope** (on/after 2026-11-15) · 966 outside it by choice · **0** archived-but-no-longer-listed. Full-library G6 pending storage. Superseded first run (before the Codex `a76bb6a` fixes): the comparison changed after it (manifest-based membership, local day scope, stall detection: Codex review of `a76bb6a` F3, F6, F7), so the owner reruns the same command on the new head before G6 is counted. Earlier result: `--reconcile --compare-only --since 2026-11-15`: 1,117 in Plaud, 151 archived · **0 missing in scope** · 966 outside it by choice (2026-05…2026-11-14) · **0** archived-but-no-longer-listed. Full-library G6 pending storage. |
 | G7 | `index rebuild` reproduces the **derived tables** identically (`recordings`, `recording_artifacts`, `sync_lag_samples`) | a + b | **(a) pass** (`ledger.test.ts`, demo step 7) · **(b) pass** (2026-12-11, owner, head `fa6ee32`) | right after an ordinary pull: 155 dirs → **155 indexed**, 0 corrupt, 0 orphaned; `index rebuild` reported the derived tables **identical** to the index they replaced |
 | G8 | Every automated test (T2–T11) green in CI | a | pass locally (`npm test`, `npm run demo`); CI: see the PR | — |
@@ -81,10 +81,27 @@ the owner question in PR #12.
   the folder was not counted). G1's residual 1 compared the listing with the
   sum of folder badges, so it may be a badge artefact; not proven, so G1
   stays provisional.
+- **G5 criterion amended (2026-12-12, owner approval).** The plan's test was
+  "recording appears with `created_at − start_at > 12 h`". On Plaud 4.0 data
+  `created_at` equals `start_at` for recordings synced late (all 8 from the
+  test day show 0.0 h), so it does not record when Plaud received a recording
+  and that test could never pass. The criterion is now: a recording **absent**
+  from an ordinary pull's listing, although the listing already held
+  recordings that started after it, is **found by a later ordinary pull**
+  inside the overlap window. That is the failure FR1a guards against.
+- **`report --lag` implied overlap is unreliable (found 2026-12-12).** It
+  is computed from `created_at − start_at`, which reads 0 for late syncs
+  (above), so it can **understate** the window: the current readout ("2 days
+  vs 14") must not be used to shorten `PLAUDPORT_PULL_OVERLAP_DAYS`. The §13
+  rule measures first appearance in the listing, which `first_seen_at`
+  records but backfills inflate. Fixing the readout is a follow-up (owner
+  question in PR #12); the 14-day default stays.
 - **FR3 live:** highlights (`mark_memo`) present on 6 of 151 recordings.
 
 ## Pending by design (class c)
 
 Overlap window (14 d) and text timeout (7 d) calibration: measurement
 installed (`report --lag`); decision at 30 days of samples or P6, whichever is
-first. Restore verification (FR14d) is P5.
+first. Until the `report --lag` follow-up above lands, judge the window from
+`first_seen_at − start_at` of recordings found by ordinary pulls, not from
+the printed implied overlap. Restore verification (FR14d) is P5.

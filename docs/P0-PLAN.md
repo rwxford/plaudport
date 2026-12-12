@@ -483,7 +483,7 @@ the result is recorded. Anything not run is recorded as **pending** in
 | G2 | Dense day: `pull --since <day> --until <day> --dry-run` on a day with ≥ 10 recordings matches the web UI for that day. The `--until` bound is what makes the total comparable to one day (C6). | b | owner picks the day | owner | count vs. web count |
 | G3 | Expired URL — **two checks.** (a, automated on the fake server) `PLAUDPORT_DEBUG_URL_AGE_HOURS=25` forces the freshness rule → re-fetch, `attempts` stays 0. (b, live) a **real** presigned URL is retained past its 24 h expiry, the S3 403 is observed, then `get_file` refreshes it and the download completes — the PRD's "deliberately allowed to expire" (C5). | a + b | one pending recording; (b) 24 h elapsed | owner | ledger row: state, attempts; for (b), the observed 403 then success |
 | G4 | Transcript-less recording lands `plaud_text_pending` and later resolves | b | a recording Plaud has not yet transcribed (common within minutes of sync) | owner, two runs ≥ 10 min apart | state before/after |
-| G5 | Late-synced recording discovered: owner records on the Note Pro with the phone app closed, syncs the next day, runs `pull`; recording appears with `created_at − start_at > 12 h` and inside the overlap window | b | Note Pro, one day | owner | lag hours from `report --lag` |
+| G5 | Late-synced recording discovered: owner records on the Note Pro with the phone app closed, syncs the next day, runs ordinary `pull`s; the recording is **absent** from an ordinary pull's listing that already holds recordings that started after it, and a **later ordinary pull finds it** inside the overlap window (amended 2026-12-12: the original `created_at − start_at > 12 h` test cannot pass, because Plaud 4.0 sets `created_at` = `start_at` for late syncs) | b | Note Pro, one day | owner | `start_at` and `first_seen_at` from `sync_lag_samples` |
 | G6 | `pull --reconcile` reports 0 defects after G1 | b | G1 done | owner | defects count |
 | G7 | `index rebuild` after G1 reproduces the **derived tables** identically (`recordings`, `recording_artifacts`, `sync_lag_samples`; `runs`/`defects` are observational and excluded) — SQL dump diff of those tables | a + b | G1 done | owner | diff is empty |
 | G8 | Every automated test (T2–T11) green in CI | a | — | CI | green check on the PR |
@@ -674,3 +674,15 @@ Three findings, all fixed; each regression test fails with its fix reverted:
 | # | Finding | Fix | Regression test |
 |---|---|---|---|
 | CR-33 | **[P2]** The page classifier treated any body with `total` (or `offset`/`returned`) as a page, so a valid unpaginated outline such as `{"title":…,"total":1,"topics":[…]}` became `incomplete_pagination` and stayed pending. | A first response is a page only by pagination-specific keys: `segments`/`marks`, `next_cursor`, or the pinned package's envelope (`file_id` with `block`). Every continuation is still held to the strict page schema. | `plaudMcp.test.ts` "[codex 6416ec7/efb5f5c] a valid UNPAGINATED block body…" now runs both fixtures, including Codex's outline with `total` (fails without the fix); the strict first-page and continuation tests still pass |
+
+### G5 criterion amendment (owner, 2026-12-12)
+
+The live G5 run showed Plaud 4.0 sets `created_at` equal to `start_at` for a
+recording synced a day late, so "`created_at − start_at > 12 h`" cannot
+detect a late sync. With the owner's approval, G5 now checks the behaviour
+FR1a exists for: a recording missing from one ordinary pull, whose listing
+already held newer recordings, is found by a later ordinary pull. The PRD
+exit criterion (§9 P0 (e), "discovered by the overlap window") is unchanged.
+The same finding means `report --lag`'s implied overlap, computed from
+`created_at`, can understate the window; it is recorded in `P0-GATE.md` and
+left for a follow-up rather than changed in this evidence-only commit.
