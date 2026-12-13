@@ -2,7 +2,7 @@
  * Child-process helper for lock.test.ts: the lock is an OS lock, so it has to be
  * exercised across real processes, not simulated in one.
  *
- *   hold  <root>                  acquire once; print HELD (or BUSY, exit 3); wait to be killed
+ *   hold  <root> [stateDir]       acquire once; print HELD (or BUSY, exit 3); wait to be killed
  *   hold-gc <root>                same, but DROP the reference and force GC before printing HELD
  *                                 (run with --expose-gc): the lock must survive collection
  *   write <root> <rel> <count>    spin until acquired; write <count> revisions + manifests; release
@@ -14,7 +14,7 @@ import { cleanupRecording, commitManifest, readRecording, withRevision, writeRev
 const [mode, root, rel, countArg] = process.argv.slice(2);
 
 if (mode === "hold") {
-  const lock = ArchiveLock.tryAcquire(root!);
+  const lock = ArchiveLock.tryAcquire(root!, new Date(), rel || undefined); // rel = optional state dir here
   if (!lock) {
     process.stdout.write("BUSY\n");
     process.exit(3);

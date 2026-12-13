@@ -31,6 +31,7 @@ async function main(): Promise<void> {
     retryReportAfter: cfg.retryReportAfter,
     overlapDays: cfg.overlapDays,
     textTimeoutDays: cfg.textTimeoutDays,
+    stateDir: cfg.stateDir,
   });
   if (!r) {
     console.log("No archive yet — run `plaudport pull --all` (or --since) first.");

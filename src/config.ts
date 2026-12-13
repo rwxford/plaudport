@@ -2,7 +2,8 @@ import { loadEnvFile, unwrapValue } from "./env.js";
 import { hostnameOf } from "./hostname.js";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { defaultStateDir } from "./archive/layout.js";
 import { z } from "zod";
 
 /**
@@ -59,6 +60,7 @@ const intIn = (min: number, max: number, dflt: number) =>
 
 export const PipelineSchema = z.object({
   PLAUDPORT_ARCHIVE_ROOT: z.string().min(1).optional().default("./data/archive"),
+  PLAUDPORT_STATE_DIR: z.string().optional().default(""),
   PLAUDPORT_PULL_OVERLAP_DAYS: intIn(1, 365, 14),
   PLAUDPORT_PLAUD_TEXT_TIMEOUT_DAYS: intIn(1, 365, 7),
   PLAUDPORT_RETRY_REPORT_AFTER: intIn(1, 1000, 3),
@@ -77,6 +79,13 @@ export const PipelineSchema = z.object({
 
 export interface PipelineConfig {
   archiveRoot: string;
+  /**
+   * Local state: ledger, writer lock, run reports, gate scratch. Equals
+   * `<archiveRoot>/.plaudport` unless `PLAUDPORT_STATE_DIR` is set (split mode).
+   */
+  stateDir: string;
+  /** True when `PLAUDPORT_STATE_DIR` puts local state outside the archive. */
+  splitState: boolean;
   overlapDays: number;
   textTimeoutDays: number;
   retryReportAfter: number;
@@ -99,16 +108,44 @@ export function defaultMcpDir(platform: NodeJS.Platform = process.platform, home
     : join(home, ".local", "share", "plaudport", "mcp");
 }
 
+/** `~` or `~/…` → the home directory; anything else unchanged. */
+export function expandHome(p: string, home = homedir()): string {
+  if (p === "~") return home;
+  if (p.startsWith("~/")) return join(home, p.slice(2));
+  return p;
+}
+
+/** True when `child` is `parent` or lies inside it. */
+function within(parent: string, child: string): boolean {
+  const r = relative(resolve(parent), resolve(child));
+  return r === "" || (!r.startsWith("..") && !isAbsolute(r));
+}
+
 export function parsePipelineSettings(
   env: Record<string, string | undefined>,
+  home = homedir(),
 ): { ok: true; config: PipelineConfig } | { ok: false; errors: string[] } {
   const r = PipelineSchema.safeParse(env);
   if (!r.success) return { ok: false, errors: r.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`) };
   const d = r.data;
+  const archiveRoot = expandHome(d.PLAUDPORT_ARCHIVE_ROOT.trim(), home);
+  const rawState = d.PLAUDPORT_STATE_DIR.trim();
+  let stateDir = defaultStateDir(archiveRoot);
+  if (rawState) {
+    const s = expandHome(rawState, home);
+    if (!isAbsolute(s)) return { ok: false, errors: ["PLAUDPORT_STATE_DIR: must be an absolute path (or start with ~/)"] };
+    if (within(archiveRoot, s)) {
+      return { ok: false, errors: ["PLAUDPORT_STATE_DIR: must be outside PLAUDPORT_ARCHIVE_ROOT (leave it unset to keep state inside the archive)"] };
+    }
+    if (within(s, archiveRoot)) return { ok: false, errors: ["PLAUDPORT_STATE_DIR: must not contain PLAUDPORT_ARCHIVE_ROOT"] };
+    stateDir = resolve(s);
+  }
   return {
     ok: true,
     config: {
-      archiveRoot: d.PLAUDPORT_ARCHIVE_ROOT,
+      archiveRoot,
+      stateDir,
+      splitState: rawState !== "",
       overlapDays: d.PLAUDPORT_PULL_OVERLAP_DAYS,
       textTimeoutDays: d.PLAUDPORT_PLAUD_TEXT_TIMEOUT_DAYS,
       retryReportAfter: d.PLAUDPORT_RETRY_REPORT_AFTER,

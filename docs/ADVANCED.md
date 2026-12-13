@@ -29,7 +29,8 @@ All settings come from the environment; `.env.example` is the template.
 | `PLAUD_REQUEST_TIMEOUT_MS` | no | `30000` | Per-request timeout |
 | `PLAUD_REDACT_SAMPLES` | no | `true` | Strip string values out of report samples |
 | `PLAUD_ALLOW_WRITE_TEST` | no | `false` | Unlocks the guarded M0 write test |
-| `PLAUDPORT_ARCHIVE_ROOT` | no | `./data/archive` | v2 archive root (system of record); point at a backed-up volume |
+| `PLAUDPORT_ARCHIVE_ROOT` | no | `./data/archive` | v2 archive root (system of record); point at a backed-up volume. `~/` is expanded |
+| `PLAUDPORT_STATE_DIR` | no | — (= `<archive>/.plaudport`) | Local state: SQLite ledger, writer lock, run reports, gate scratch. Set it to an unsynced local path when the archive is in a synced folder (iCloud Drive); must be absolute or `~/…` and outside the archive. See `docs/ICLOUD-ARCHIVE.md` (FR14a) |
 | `PLAUDPORT_BACKUP_HINT` | no | — | Note that a backup exists; silences `doctor`'s boot-volume warning (FR14a) |
 | `PLAUDPORT_PULL_OVERLAP_DAYS` | no | `14` | Days re-listed before the newest archived recording (FR1a, §13) |
 | `PLAUDPORT_PLAUD_TEXT_TIMEOUT_DAYS` | no | `7` | Days to wait for each Plaud artifact before `absent` (FR1b, §13) |
@@ -47,7 +48,7 @@ freshness); they're listed and commented out at the bottom of `.env.example`.
 ## Scripts
 | Command | What it does |
 |---|---|
-| `npm run doctor -- [--install-mcp]` | v2: check Node, archive root, Plaud's MCP package (pin-install with `--install-mcp`), login, lock |
+| `npm run doctor -- [--install-mcp] [--claim-archive]` | v2: check Node, archive root, local state (synced-folder check), the archive's writer claim, Plaud's MCP package (pin-install with `--install-mcp`), login, lock. `--claim-archive` (split layout only) makes this Mac the archive's one writer after another writer is retired |
 | `npm run login` | v2: sign in to Plaud once (Plaud's own browser sign-in; token stays in `~/.plaud/`) |
 | `npm run pull -- [--all \| --since D] [--until D] [--dry-run]` | v2: archive the library locally — audio + Plaud's text, by id, with an overlap window |
 | `npm run pull -- --reconcile` | v2: list the whole library and log anything missing as a discovery defect (exit 2), then archive it |

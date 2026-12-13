@@ -1,9 +1,10 @@
 import Database from "better-sqlite3";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { join } from "node:path";
-import { ensureDirDurable } from "./fsx.js";
-import { lockDbPath, lockInfoPath, STATE_DIR } from "./layout.js";
+import { join, resolve } from "node:path";
+import { ensureDirDurable, fsyncDir, writeFileAtomic } from "./fsx.js";
+import { archiveStateDir, defaultStateDir, lockDbPath, lockInfoPath } from "./layout.js";
 
 /**
  * The single-writer archive lock (P0-D8; PRD FR14b).
@@ -47,12 +48,24 @@ export class ArchiveLock {
     readonly info: LockInfo,
   ) {}
 
-  /** Try once; `null` if another live process holds the lock. */
-  static tryAcquire(root: string, now: Date = new Date()): ArchiveLock | null {
-    ensureDirDurable(join(root, STATE_DIR));
+  /**
+   * Try once; `null` if another live process holds the lock. `stateDir` is
+   * where the lock lives (default: inside the archive, the legacy layout).
+   * With a separate state dir the lock only excludes writers that share that
+   * dir, so the archive also carries a writer claim (see `claimArchive`); a
+   * claim by a different writer throws `ArchiveClaimedError`.
+   */
+  static tryAcquire(
+    root: string,
+    now: Date = new Date(),
+    stateDir: string = defaultStateDir(root),
+    /** Internal: `claimArchive` takes the claim instead of checking it. */
+    takeClaim = false,
+  ): ArchiveLock | null {
+    ensureDirDurable(stateDir);
     let db: Database.Database | null = null;
     try {
-      db = new Database(lockDbPath(root), { timeout: 0 });
+      db = new Database(lockDbPath(root, stateDir), { timeout: 0 });
       db.exec("BEGIN EXCLUSIVE");
     } catch (e) {
       try {
@@ -65,12 +78,22 @@ export class ArchiveLock {
     }
     const info: LockInfo = { pid: process.pid, host: hostname(), startedAt: now.toISOString() };
     try {
-      writeFileSync(lockInfoPath(root), JSON.stringify(info) + "\n", { mode: 0o600 });
+      writeFileSync(lockInfoPath(root, stateDir), JSON.stringify(info) + "\n", { mode: 0o600 });
     } catch {
       /* informational only */
     }
     const lock = new ArchiveLock(db, root, info);
     HELD.add(lock);
+    if (isSplit(root, stateDir)) {
+      try {
+        const claim = readClaim(root);
+        if (!claim || takeClaim) writeClaim(root, stateDir, now);
+        else if (claim.writerId !== writerId(stateDir)) throw new ArchiveClaimedError(claim);
+      } catch (e) {
+        lock.release();
+        throw e;
+      }
+    }
     return lock;
   }
 
@@ -106,8 +129,8 @@ function isBusy(e: unknown): boolean {
  * with a non-blocking BEGIN EXCLUSIVE and immediately rolls back. Never breaks
  * a held lock. Must not be called by the process that holds it.
  */
-export function probeLock(root: string): { held: boolean; info: LockInfo | null; leftoverFile: boolean } {
-  const infoPath = lockInfoPath(root);
+export function probeLock(root: string, stateDir: string = defaultStateDir(root)): { held: boolean; info: LockInfo | null; leftoverFile: boolean } {
+  const infoPath = lockInfoPath(root, stateDir);
   let info: LockInfo | null = null;
   if (existsSync(infoPath)) {
     try {
@@ -116,8 +139,8 @@ export function probeLock(root: string): { held: boolean; info: LockInfo | null;
       info = null;
     }
   }
-  if (!existsSync(lockDbPath(root))) return { held: false, info, leftoverFile: existsSync(infoPath) };
-  const db = new Database(lockDbPath(root), { timeout: 0 });
+  if (!existsSync(lockDbPath(root, stateDir))) return { held: false, info, leftoverFile: existsSync(infoPath) };
+  const db = new Database(lockDbPath(root, stateDir), { timeout: 0 });
   try {
     db.exec("BEGIN EXCLUSIVE");
     db.exec("ROLLBACK");
@@ -128,4 +151,76 @@ export function probeLock(root: string): { held: boolean; info: LockInfo | null;
   } finally {
     db.close();
   }
+}
+
+// --- writer claim (split mode) -------------------------------------------------
+
+/**
+ * In split mode the lock sits in a local, unsynced state dir, so it cannot see
+ * a writer on another Mac that syncs the same archive. The archive therefore
+ * records which writer owns it: `<root>/.plaudport/writer.json`, holding an id
+ * derived from this host's name and the absolute state dir (no secrets, no
+ * paths). A writer whose id differs refuses to write until the owner moves the
+ * claim deliberately (`plaudport doctor --claim-archive`). A synced folder has
+ * no locking of its own, so this is the cross-machine half of single-writer
+ * protection; it cannot stop two Macs that start at the same instant before
+ * either claim has synced — the documented rule is still one writer.
+ */
+export interface WriterClaim {
+  schema: 1;
+  writerId: string;
+  host: string;
+  claimedAt: string;
+}
+
+export class ArchiveClaimedError extends Error {
+  constructor(readonly claim: WriterClaim) {
+    super(
+      `this archive is claimed by another PlaudPort writer (host ${claim.host}, since ${claim.claimedAt}); ` +
+        "only one writer may use it. If that writer is retired, run `plaudport doctor --claim-archive` here",
+    );
+    this.name = "ArchiveClaimedError";
+  }
+}
+
+const claimPath = (root: string) => join(archiveStateDir(root), "writer.json");
+
+export function isSplit(root: string, stateDir: string): boolean {
+  return resolve(stateDir) !== resolve(defaultStateDir(root));
+}
+
+export function writerId(stateDir: string, host = hostname()): string {
+  return createHash("sha256").update(`${host}\0${resolve(stateDir)}`).digest("hex").slice(0, 16);
+}
+
+export function readClaim(root: string): WriterClaim | null {
+  const p = claimPath(root);
+  if (!existsSync(p)) return null;
+  try {
+    const c = JSON.parse(readFileSync(p, "utf8")) as WriterClaim;
+    return c.schema === 1 && typeof c.writerId === "string" ? c : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeClaim(root: string, stateDir: string, now: Date): WriterClaim {
+  const c: WriterClaim = { schema: 1, writerId: writerId(stateDir), host: hostname(), claimedAt: now.toISOString() };
+  ensureDirDurable(archiveStateDir(root));
+  writeFileAtomic(claimPath(root), JSON.stringify(c, null, 2) + "\n");
+  fsyncDir(archiveStateDir(root));
+  return c;
+}
+
+/**
+ * Make this writer the archive's writer (split mode). Takes the local lock so
+ * it never races this Mac's own pull; the owner asserts no other Mac writes.
+ */
+export function claimArchive(root: string, stateDir: string, now: Date = new Date()): { claim: WriterClaim; previous: WriterClaim | null } | "busy" {
+  if (!isSplit(root, stateDir)) throw new Error("--claim-archive only applies with PLAUDPORT_STATE_DIR set (split layout)");
+  const previous = readClaim(root);
+  const lock = ArchiveLock.tryAcquire(root, now, stateDir, true);
+  if (!lock) return "busy";
+  lock.release();
+  return { claim: readClaim(root)!, previous };
 }

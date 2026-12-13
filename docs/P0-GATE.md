@@ -98,6 +98,46 @@ the owner question in PR #12.
   question in PR #12); the 14-day default stays.
 - **FR3 live:** highlights (`mark_memo`) present on 6 of 151 recordings.
 
+## Storage workflow pilot (iCloud Drive, D9) — pending (owner)
+
+Evidence class **b** (owner's Mac, live account). It covers the storage workflow
+only and does not stand in for the full-library G1c or G6. The steps (P1–P10)
+are in [`ICLOUD-ARCHIVE.md`](ICLOUD-ARCHIVE.md#pilot-before-any-migration).
+
+- **Archive:** a separate test archive at `~/Documents/PlaudPort Pilot`, with
+  its state in `~/Library/Application Support/PlaudPort/pilot-state`. The
+  existing archive is untouched.
+- **Prerequisites:**
+  - Desktop & Documents in iCloud Drive is on;
+  - the owner approves a small date range D;
+  - the split-state PR is checked out.
+- **Automated (class a), done:** `src/stateDir.test.ts` covers
+  - the legacy and split layouts;
+  - no SQLite, lock, report or gate files in the archive;
+  - lock contention with local state;
+  - the writer claim across state dirs;
+  - an index rebuild into a fresh local ledger;
+  - discovery coverage and an unfinished listing range surviving loss of the
+    local state;
+  - offloaded audio, simulated with the `.icloud` placeholder, not being
+    re-downloaded or reported missing.
+
+| Step | Result |
+|---|---|
+| P1 preflight | pending |
+| P2 pilot pull (D) | pending |
+| P3 checksums | pending |
+| P4 no local state in the synced tree | pending |
+| P5 Finder shows uploaded | pending |
+| P6 Remove Download (dataless count) | pending |
+| P7 second pull, audio offloaded: no re-download, no duplicates | pending |
+| P8 compare-only: 0 missing in scope | pending |
+| P9 sample retrieved and re-verified | pending |
+| P10 rebuild into a fresh local ledger | pending |
+
+Migrating the existing archive to iCloud Drive is a separate owner decision
+after this pilot passes and O9 is answered.
+
 ## Pending by design (class c)
 
 Overlap window (14 d) and text timeout (7 d) calibration: measurement

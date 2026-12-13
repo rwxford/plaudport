@@ -1,9 +1,9 @@
 import { existsSync, readFileSync, statfsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import type { PipelineConfig } from "./config.js";
 import { describeGap, readTokenExpiry } from "./jwt.js";
-import { probeLock, type LockInfo } from "./archive/lock.js";
+import { isSplit, probeLock, readClaim, writerId, type LockInfo, type WriterClaim } from "./archive/lock.js";
 import { installedVersion, resolveEntry } from "./sources/plaudMcp.js";
 
 /**
@@ -30,7 +30,10 @@ export interface DoctorEnv {
   mcpEntry: (dir: string, explicit: string) => string | null;
   readFile: (path: string) => string | null;
   freeBytes: (path: string) => number | null;
-  probeLock: (root: string) => { held: boolean; info: LockInfo | null; leftoverFile: boolean };
+  probeLock: (root: string, stateDir: string) => { held: boolean; info: LockInfo | null; leftoverFile: boolean };
+  /** The archive's writer claim (split layout), or null. */
+  readClaim: (root: string) => WriterClaim | null;
+  writerId: (stateDir: string) => string;
 }
 
 /** `nativeSqliteOk` is passed in so this module never loads the native addon itself. */
@@ -55,8 +58,25 @@ export function defaultDoctorEnv(cfg: PipelineConfig, nativeSqliteOk: () => bool
         return null;
       }
     },
-    probeLock: (root) => (existsSync(root) ? probeLock(root) : { held: false, info: null, leftoverFile: false }),
+    probeLock: (root, stateDir) => (existsSync(stateDir) ? probeLock(root, stateDir) : { held: false, info: null, leftoverFile: false }),
+    readClaim: (root) => (existsSync(root) ? readClaim(root) : null),
+    writerId: (stateDir) => writerId(stateDir),
   };
+}
+
+/**
+ * Folders macOS may sync to iCloud Drive: iCloud Drive itself, and Desktop and
+ * Documents (synced when "Desktop & Documents Folders" is on, which a path
+ * alone cannot tell). SQLite databases and the writer lock must never live in
+ * one: a sync client copies files mid-write and has no POSIX locks.
+ */
+export function maybeSynced(path: string, home: string): boolean {
+  const p = resolve(path);
+  const under = (d: string) => {
+    const r = relative(resolve(d), p);
+    return r === "" || (!r.startsWith("..") && !isAbsolute(r));
+  };
+  return [join(home, "Library", "Mobile Documents"), join(home, "Documents"), join(home, "Desktop")].some(under);
 }
 
 /** Is a path on the boot volume? (macOS: anything not under /Volumes/.) */
@@ -133,7 +153,29 @@ export function runDoctor(env: DoctorEnv): { checks: Check[]; ok: boolean } {
   }
 
   // Archive lock (R7): surfaced, never broken.
-  const lk = env.probeLock(root);
+  // Local state: ledger, lock, reports, gate scratch (PLAUDPORT_STATE_DIR).
+  if (cfg.splitState) {
+    if (maybeSynced(cfg.stateDir, env.home)) {
+      add("Local state", "fail", `${cfg.stateDir} may be synced (iCloud Drive, Documents or Desktop) — the ledger and lock must be on an unsynced local path, e.g. ~/Library/Application Support/PlaudPort/state`);
+    } else {
+      add("Local state", "ok", `${cfg.stateDir} (ledger, lock, reports; outside the archive)`);
+    }
+    const claim = env.readClaim(root);
+    if (!claim) add("Archive writer", "ok", "unclaimed — the next pull claims it for this Mac");
+    else if (claim.writerId === env.writerId(cfg.stateDir)) add("Archive writer", "ok", `this Mac (claimed ${claim.claimedAt})`);
+    else
+      add(
+        "Archive writer",
+        "fail",
+        `claimed by another writer (host ${claim.host}, since ${claim.claimedAt}); only one writer may use the archive. If it is retired, run \`plaudport doctor --claim-archive\``,
+      );
+  } else if (maybeSynced(root, env.home)) {
+    add("Local state", "warn", `the ledger and lock are inside an archive that may be synced (${root}) — set PLAUDPORT_STATE_DIR to an unsynced local directory`);
+  } else {
+    add("Local state", "ok", `inside the archive (${join(root, ".plaudport")})`);
+  }
+
+  const lk = env.probeLock(root, cfg.stateDir);
   if (lk.held) {
     const who = lk.info ? `pid ${lk.info.pid} on ${lk.info.host}, since ${lk.info.startedAt}` : "another process";
     add("Archive lock", "warn", `held by ${who} — a pull is running (or wedged). It is never force-broken; the OS frees it when that process exits`);

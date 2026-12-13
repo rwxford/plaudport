@@ -68,11 +68,13 @@ export async function buildReport(
     retryReportAfter: number;
     overlapDays: number;
     textTimeoutDays: number;
+    /** Local state dir holding the ledger (default: inside the archive). */
+    stateDir?: string;
     rand?: () => number;
   },
 ): Promise<Report | null> {
-  if (!existsSync(ledgerPath(root))) return null;
-  const l = new Ledger(ledgerPath(root), { readonly: true });
+  if (!existsSync(ledgerPath(root, opts.stateDir))) return null;
+  const l = new Ledger(ledgerPath(root, opts.stateDir), { readonly: true });
   try {
     const q = <T>(sql: string, ...a: unknown[]) => l.db.prepare(sql).all(...a) as T[];
     const artRows = q<{ artifact: string; state: string; n: number }>(

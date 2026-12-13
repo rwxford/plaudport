@@ -138,3 +138,8 @@ gitignored): `<YYYY>/<MM>/<recording-id>/` holds `audio.mp3`, a `manifest.json`
 with checksums, and immutable `rev-NNNN/` revisions. Point it at a volume you
 back up — `doctor` warns until `PLAUDPORT_BACKUP_HINT` says you have one. Logs
 and reports carry counts and states only, never titles or ids.
+
+If the archive is in a synced folder (iCloud Drive), also set
+`PLAUDPORT_STATE_DIR` to an unsynced local folder so the ledger, the lock and
+run reports stay off the synced tree; see [ICLOUD-ARCHIVE.md](ICLOUD-ARCHIVE.md).
+Only one Mac may write a given archive.

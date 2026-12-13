@@ -45,15 +45,44 @@ export function revNumber(name: string): number | null {
   return m ? Number(m[1]) : null;
 }
 
-export function lockDbPath(root: string): string {
-  return join(root, STATE_DIR, "lock.sqlite");
+/*
+ * Two places hold PlaudPort's own files:
+ *
+ *   archive state  `<root>/.plaudport/` — what belongs to the ARCHIVE and must
+ *                  travel with it: discovery coverage (`discovery.json`) and,
+ *                  in split mode, the writer claim (`writer.json`).
+ *   local state    the SQLite ledger, the writer lock, run reports and gate
+ *                  scratch files (which can hold a signed URL). By default this
+ *                  is the same `<root>/.plaudport/` (the legacy layout); with
+ *                  `PLAUDPORT_STATE_DIR` it is a separate, unsynced directory,
+ *                  so a synced archive (e.g. iCloud Drive) never carries SQLite
+ *                  files, a lock, or a URL.
+ *
+ * Every path helper takes the local state dir explicitly; omitting it means
+ * the legacy layout.
+ */
+
+/** The archive's own state dir (discovery coverage, writer claim). */
+export function archiveStateDir(root: string): string {
+  return join(root, STATE_DIR);
 }
-export function lockInfoPath(root: string): string {
-  return join(root, STATE_DIR, "lock");
+/** Local state when `PLAUDPORT_STATE_DIR` is unset: inside the archive (legacy). */
+export function defaultStateDir(root: string): string {
+  return join(root, STATE_DIR);
 }
-export function ledgerPath(root: string): string {
-  return join(root, STATE_DIR, "ledger.sqlite");
+
+export function lockDbPath(root: string, stateDir = defaultStateDir(root)): string {
+  return join(stateDir, "lock.sqlite");
 }
-export function reportsDir(root: string): string {
-  return join(root, STATE_DIR, "reports");
+export function lockInfoPath(root: string, stateDir = defaultStateDir(root)): string {
+  return join(stateDir, "lock");
+}
+export function ledgerPath(root: string, stateDir = defaultStateDir(root)): string {
+  return join(stateDir, "ledger.sqlite");
+}
+export function reportsDir(root: string, stateDir = defaultStateDir(root)): string {
+  return join(stateDir, "reports");
+}
+export function gateDir(root: string, stateDir = defaultStateDir(root)): string {
+  return join(stateDir, "gate");
 }

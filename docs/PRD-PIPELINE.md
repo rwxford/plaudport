@@ -1,6 +1,6 @@
 # PRD — Plaud as Capture Device, Everything Else Local ("PlaudPort v2")
 
-**Status:** v14, approved · P0 **implemented; live-account gate pending** (`P0-GATE.md`) · **Owner:** Ross Weatherford (rwxford) ·
+**Status:** v15, approved · P0 **implemented; live-account gate pending** (`P0-GATE.md`) · **Owner:** Ross Weatherford (rwxford) ·
 **Priority:** primary. Supersedes `PRD-SHARE-IMPORT.md` as the main line of work;
 share import and the upload path (`UPLOAD-API.md`) become sub-features of this one.
 
@@ -27,6 +27,7 @@ share import and the upload path (`UPLOAD-API.md`) become sub-features of this o
 | v11 | 2026-12-09 | §4 records Plaud 4.0 facts from the first live runs: presigned audio is served from `prod-plaud-content-storage.s3-accelerate.amazonaws.com` (default allowlist updated); `@plaud-ai/mcp` 0.3.15–0.3.18 add a V2 recording service and call P0's tools legacy; listing items gain `is_team_file` and `contributed_at` | P0 live gate (owner); see `P0-GATE.md` |
 | v12 | 2026-12-09 | FR1a: the overlap window reaches back from the newest recording seen by a **completed** listing, and an unfinished listing's range is resumed by the next ordinary pull (an interrupted newest-first listing must not advance the window past recordings it never reached) | Private review of PR #12 at `95fcf41`, finding 1 |
 | v13 | 2026-12-10 | FR14b: a recording dir without a manifest is an *interrupted initialization* only if it holds nothing but initialization debris; one with audio or later revisions is an **orphaned established recording**, never modified or deleted, reported and not indexed. FR1b: a failed artifact fetch is not a check; each artifact is fetched and saved independently, and an artifact never successfully fetched does not age out | Private re-review of PR #12 at `26b65cb`, findings 1–2 |
+| v15 | 2026-12-13 | D9: the owner keeps the archive in **iCloud Drive** (`~/Documents/PlaudPort Archive`). FR14a: a synced archive root needs `PLAUDPORT_STATE_DIR` — ledger, writer lock, run reports and gate scratch on an unsynced local path; the archive carries recordings, manifests, revisions, discovery coverage and a writer claim; one writer per archive. NFR2 scoped to PlaudPort's own traffic, with the iCloud storage decision recorded in §8; O9 added (policy for customer audio in iCloud) | Owner decision; split-state PR (see `docs/ICLOUD-ARCHIVE.md`) |
 | v14 | 2026-12-11 | §4: the package fetches `data_link` bodies itself and filters their hosts only when `PLAUD_DATA_LINK_ALLOWED_HOSTS` is set; PlaudPort passes its validated allowlist (NFR2). FR1a/FR1d: a listing that repeats a full page or never ends is an error, never a completed listing; compare-only membership comes from a read-only manifest scan (a recording counts only if a retained revision verifies) and its `--since` uses the MCP's local day | Codex review of PR #12 at `a76bb6a`, findings 1, 3, 6, 7 |
 
 **Review process.** Each revision is reviewed by a model other than the one
@@ -95,6 +96,7 @@ cloud sync, which Starter includes.
 | D5 | **Summaries: Claude**, via the Agent SDK or `claude` CLI, with templates in the repo. | Already the owner's reasoning layer; MEDDPIC and account-note templates are his, not Plaud's. |
 | D6 | **Destinations: local store (canonical) → optional Notion → optional markdown vault in a private GitHub repo. Everything reachable by Claude through a local MCP server.** | Local store is always correct; publishers are projections of it and can be re-run. |
 | D7 | **Run Plaud Unlimited and the pipeline in parallel for one full cycle before downgrading.** | Plaud's speaker labels and summaries stay as the control group until local output is demonstrably at least as good. |
+| D9 | **Archive storage: iCloud Drive** (owner decision, 2026-12-13). The archive root is `~/Documents/PlaudPort Archive`, synced by macOS; PlaudPort uses ordinary file operations and never talks to iCloud. The SQLite ledger, writer lock, run reports and gate scratch live in an unsynced local state dir (`~/Library/Application Support/PlaudPort/state`). Piloted on a separate test archive first; migrating the existing archive is a separate decision after the pilot. | No external drive, and the full library (~45 GB) exceeds the Mac's free space; iCloud Drive with "Optimize Mac Storage" keeps the archive complete while letting old audio leave the local disk. A sync client copies files mid-write and has no POSIX locks, so databases and the lock must stay off it. |
 | D8 | **Node stays the host; Python runs as a managed sidecar** for the ML engines. | The repo, CLI, web UI, credential sync and ledger are Node. The transcription/diarization ecosystem is Python/MLX. One `plaudport doctor` sets up the sidecar venv. |
 
 ## 3. Scope
@@ -344,7 +346,20 @@ Phase 2, still blocked on a credential).
   - FR14a. `PLAUDPORT_ARCHIVE_ROOT` is configurable and may point at an external
     or synced volume; the default under the repo is for development only, and
     `doctor` warns when the archive root is on the boot volume with no backup
-    configured.
+    configured. **A synced archive root (iCloud Drive, D9) requires
+    `PLAUDPORT_STATE_DIR`**: the SQLite ledger, the writer lock, run reports
+    and gate scratch files (which can hold a signed URL) live there, on an
+    unsynced local path outside the archive; the archive then holds only
+    recordings, manifests, revisions, discovery coverage (`discovery.json`)
+    and a **writer claim** (`writer.json`). Unset, everything stays in
+    `<archive>/.plaudport/` as before. **One writer per archive:** the lock
+    excludes a second process on the Mac that holds the state dir; the claim
+    makes a writer with a different state dir (another Mac) refuse to write
+    until the owner moves the claim deliberately (`doctor --claim-archive`).
+    `doctor` fails a state dir that may be synced and warns when a legacy
+    archive (state inside it) may be synced. A pull never reads archived
+    audio, so audio iCloud has offloaded is neither re-downloaded nor
+    reported missing; `report --verify-audio` reads it and so downloads it.
   - FR14b. **Atomic recording revisions, not just atomic files.** Per-file
     temp-and-rename is necessary but not sufficient: an update that rewrites
     `transcript.json` and crashes before `summary-*.md` would leave a complete
@@ -451,7 +466,12 @@ Phase 2, still blocked on a credential).
 - NFR2. **No audio leaves the Mac except to the cloud STT engine when explicitly
   double-enabled (FR5), and to Plaud via the optional `push`.** An outbound host
   allowlist (`PLAUD_ALLOWED_HOSTS`, extended per engine) is enforced for every
-  request, as today.
+  request, as today. NFR2 governs what **PlaudPort itself** sends: it makes no
+  request to any storage provider. Where the owner keeps the archive root is a
+  storage decision under FR14a; the owner's choice of iCloud Drive (D9) means
+  archived audio and text are stored with Apple by macOS, which is recorded in
+  §8 rather than treated as a PlaudPort upload. Local state (ledger, lock,
+  signed URLs) and credentials never enter the synced tree.
 - NFR3. Throughput target on M4 / 24 GB: a 60-minute recording fully processed
   (transcribe + diarize + identify) in under 5 minutes; a day's 3–4 hours in
   under 20. Parakeet and whisper-turbo on MLX are both well above real time;
@@ -522,6 +542,15 @@ OWASP mapping in `PRD.md` §8 still applies. New in v2:
   deletion of Plaud-side voiceprints once the local library is proven, and
   (c) treating Plaud's cloud as a transit buffer, not an archive: once a
   recording is pulled and verified locally, nothing depends on it staying there.
+- **Archive in iCloud Drive (D9).** Archived audio, Plaud's text and, from
+  P1, local transcripts and summaries are stored with Apple through iCloud
+  Drive, under the owner's Apple account. That is a third party holding
+  customer content, by the owner's choice; Advanced Data Protection
+  (end-to-end encryption for iCloud Drive) narrows who can read it and is the
+  owner's to enable. Never in the synced tree: the ledger and lock, retained
+  signed URLs (gate scratch), Plaud credentials (`~/.plaud/`), `.env`, and
+  the biometric store (FR10c, which already refuses any sync path). iCloud is
+  not a backup (BACKUP.md). Whether customer audio may live there is O9.
 - **Prompt-injection surface.** Transcripts are untrusted text; the summarizer
   wraps them as data, and the MCP server returns them as data. Nothing in a
   transcript can trigger a publish or a push.
@@ -608,6 +637,9 @@ project; summaries without it are only a cheaper Plaud.
 - **O6.** Does Coder policy permit transcripts of customer meetings in a private
   GitHub repo and/or Notion? Owner to confirm before enabling either publisher
   for customer recordings.
+- **O9.** Does Coder policy permit customer meeting audio and transcripts in
+  the owner's iCloud Drive (D9)? Owner to confirm before the existing archive
+  is migrated there; the pilot uses a small test archive.
 - **O7.** Is Apple's `SpeechAnalyzer` worth a third local engine? Spike, P1 or
   later. Same question for NVIDIA Nemotron ASR, which the community is already
   trying as a local Plaud replacement.

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { PipelineConfig } from "../config.js";
 import { AUDIO, absDir, ledgerPath, META, recordingRelDir, reportsDir } from "../archive/layout.js";
 import { ensureDirDurable } from "../archive/fsx.js";
-import { ArchiveLock } from "../archive/lock.js";
+import { ArchiveClaimedError, ArchiveLock } from "../archive/lock.js";
 import { ARTIFACT_FILE, ARTIFACTS, parseManifest, type Artifact, type Manifest } from "../archive/manifest.js";
 import {
   allocateRev,
@@ -251,7 +251,7 @@ async function runCompare(
   // invent one (Codex review of a76bb6a, F3). The index is only compared.
   const scan = scanArchiveMembership(root);
   const archived = scan.ids;
-  const ledger = existsSync(ledgerPath(root)) ? new Ledger(ledgerPath(root), { readonly: true }) : null;
+  const ledger = existsSync(ledgerPath(root, deps.cfg.stateDir)) ? new Ledger(ledgerPath(root, deps.cfg.stateDir), { readonly: true }) : null;
   const indexed = ledger?.allIds() ?? new Set<string>();
   ledger?.close();
   let indexDisagreements = 0;
@@ -454,7 +454,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
 
   // --- dry run: list and count, write nothing ---------------------------------
   if (opts.dryRun) {
-    const ledger = existsSync(ledgerPath(root)) ? new Ledger(ledgerPath(root), { readonly: true }) : null;
+    const ledger = existsSync(ledgerPath(root, deps.cfg.stateDir)) ? new Ledger(ledgerPath(root, deps.cfg.stateDir), { readonly: true }) : null;
     const known = ledger?.allIds() ?? new Set<string>();
     const window = plannedWindow(opts, readDiscoveryState(root), ledger?.maxStartAt() ?? null, cfg.overlapDays, t0);
     // Audio bytes per millisecond of recording, from what is already archived.
@@ -537,14 +537,23 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
 
   // --- 0. lock ---------------------------------------------------------------------
   ensureDirDurable(root);
-  const lock = ArchiveLock.tryAcquire(root, t0);
+  let lock: ArchiveLock | null;
+  try {
+    lock = ArchiveLock.tryAcquire(root, t0, cfg.stateDir);
+  } catch (e) {
+    if (!(e instanceof ArchiveClaimedError)) throw e;
+    report.outcome = "busy";
+    report.note = `archive claimed by another writer: ${e.message}`;
+    log(report.note);
+    return { exitCode: EXIT.busy, report };
+  }
   if (!lock) {
     report.outcome = "busy";
     report.note = "archive busy: another PlaudPort process holds the archive lock";
     log(report.note);
     return { exitCode: EXIT.busy, report };
   }
-  const ledger = new Ledger(ledgerPath(root));
+  const ledger = new Ledger(ledgerPath(root, cfg.stateDir));
   ledger.startRun(runId, kind, t0.toISOString());
   let source: RecordingSource | null = null;
   try {
@@ -776,7 +785,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     }
     report.run.finishedAt = now().toISOString();
     if (deps.revealIds) report.samples = { defects: defectIds, newIds: newIdList };
-    const reportPath = writeReport(root, report);
+    const reportPath = writeReport(root, cfg.stateDir, report);
     ledger.finishRun(runId, {
       finished_at: report.run.finishedAt,
       window_from: report.run.window?.from ?? null,
@@ -943,9 +952,9 @@ async function fetchAudio(
   }
 }
 
-function writeReport(root: string, report: PullReport): string | null {
+function writeReport(root: string, stateDir: string, report: PullReport): string | null {
   try {
-    const dir = reportsDir(root);
+    const dir = reportsDir(root, stateDir);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const p = join(dir, `${report.run.id}.json`);
     writeFileSync(p, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
