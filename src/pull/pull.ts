@@ -199,7 +199,9 @@ export function discoveryKind(
   if (opts.since || opts.until) return () => "range";
   if (!base) return () => "initial";
   const ordinaryFrom = computeWindow({}, base, overlapDays, now).from;
-  return (startAt) => (startAt.slice(0, 10) < ordinaryFrom ? "resumed" : "ordinary");
+  // The pinned MCP reads the window's dates as LOCAL days (PRD §4), so compare
+  // the recording's local day, not its UTC date (Codex review of 93c9f53).
+  return (startAt) => (localYmd(startAt) < ordinaryFrom ? "resumed" : "ordinary");
 }
 
 function blank(runId: string, kind: "pull" | "reconcile", startedAt: string, dryRun: boolean): PullReport {

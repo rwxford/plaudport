@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parsePipelineSettings, type PipelineConfig } from "./config.js";
@@ -9,7 +9,7 @@ import { initializeRecording, readRecording } from "./archive/revision.js";
 import { Ledger } from "./ledger/db.js";
 import { rebuildIndex, sweepArchive } from "./ledger/sweep.js";
 import { writeDiscoveryState } from "./pull/discoveryState.js";
-import { runPull, type PullOptions } from "./pull/pull.js";
+import { computeWindow, localYmd, runPull, type PullOptions } from "./pull/pull.js";
 import { buildReport, LAG_MIN_ELIGIBLE_SAMPLES, renderReport } from "./report.js";
 import { FakePlaud, fakeRecording, type FakeFixture } from "./testing/fakePlaud.js";
 import { initInput, tempRoot } from "./testing/fixtures.js";
@@ -189,4 +189,42 @@ test("[issue #13] a ledger from before provenance: report treats every sample as
   const now = (await buildReport(h.root, { ...base, lag: true, minLagSamples: 1 }))!;
   assert.deepEqual(now.lag!.excluded, { range: 1 });
   assert.equal(now.lag!.eligibleSamples, 1);
+});
+
+test("[codex 93c9f53] local-day boundary: a recording outside the ordinary window in local time is 'resumed', not the 20th eligible sample", async () => {
+  const prevTZ = process.env.TZ;
+  process.env.TZ = "America/Los_Angeles"; // inherited by the fake MCP child, like the real one
+  try {
+    const coveredMax = "2026-11-01T10:00:00.000Z";
+    assert.equal(computeWindow({}, coveredMax, 14, T).from, "2026-10-17", "ordinary window starts October 17");
+    // 19 recordings inside the ordinary window (local days Oct 20…Nov 4).
+    const ordinary = Array.from({ length: 19 }, (_, i) =>
+      fakeRecording(10 + i, new Date(Date.parse("2026-10-20T18:00:00Z") + i * 20 * H).toISOString().slice(0, 19)),
+    );
+    // October 17 in UTC but October 16 in Los Angeles: before the ordinary
+    // window, so the MCP lists it only because a pending range is resumed.
+    const target = fakeRecording(99, "2026-10-17T00:30:00");
+    assert.equal(localYmd("2026-10-17T00:30:00.000Z"), "2026-10-16");
+    const h = harness({ recordings: [...ordinary, target] });
+    mkdirSync(join(h.root, ".plaudport"), { recursive: true });
+    writeDiscoveryState(h.root, { schema: 1, coveredMaxStartAt: coveredMax, pending: { from: "2026-10-01", to: "2026-11-06" } });
+
+    const { report } = await h.pull({}, T); // ordinary pull, widened by the pending range
+    assert.equal(report.newIds, 20);
+    assert.equal(h.manifest(target.id).firstSeenBy, "resumed");
+    assert.ok(ordinary.every((x) => h.manifest(x.id).firstSeenBy === "ordinary"));
+
+    const r = (await buildReport(h.root, { ...base, lag: true }))!; // production threshold
+    assert.equal(r.lag!.minEligibleSamples, LAG_MIN_ELIGIBLE_SAMPLES);
+    assert.equal(LAG_MIN_ELIGIBLE_SAMPLES, 20);
+    assert.equal(r.lag!.eligibleSamples, 19, "the resumed recording must not become the 20th eligible sample");
+    assert.deepEqual(r.lag!.excluded, { resumed: 1 });
+    assert.equal(r.lag!.evidence, "insufficient");
+    assert.match(renderReport(r), /recommended overlap: insufficient evidence — 19 eligible sample\(s\), 20 needed/);
+    const json = JSON.parse(JSON.stringify(r)) as { lag: { impliedOverlapDays: unknown } };
+    assert.equal(json.lag.impliedOverlapDays, null);
+  } finally {
+    if (prevTZ === undefined) delete process.env.TZ;
+    else process.env.TZ = prevTZ;
+  }
 });
