@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS defects (
 
 CREATE TABLE IF NOT EXISTS sync_lag_samples (
   id TEXT PRIMARY KEY, start_at TEXT NOT NULL, created_at TEXT NOT NULL,
-  first_seen_at TEXT NOT NULL, lag_hours REAL NOT NULL
+  first_seen_at TEXT NOT NULL, lag_hours REAL NOT NULL,
+  first_seen_by TEXT  -- kind of run that first discovered it (issue #13); NULL = unknown
 );
 `;
 
@@ -156,6 +157,12 @@ export class Ledger {
     if (!cols.some((c) => c.name === "text_last_attempt_at")) {
       this.db.exec("ALTER TABLE recordings ADD COLUMN text_last_attempt_at TEXT; UPDATE recordings SET manifest_hash = NULL;");
     }
+    // Ledgers created before discovery provenance (issue #13): add the column
+    // and force the sweep to re-derive every sample from its manifest.
+    const lagCols = this.db.prepare("PRAGMA table_info(sync_lag_samples)").all() as { name: string }[];
+    if (!lagCols.some((c) => c.name === "first_seen_by")) {
+      this.db.exec("ALTER TABLE sync_lag_samples ADD COLUMN first_seen_by TEXT; UPDATE recordings SET manifest_hash = NULL;");
+    }
   }
 
   close(): void {
@@ -184,11 +191,11 @@ export class Ledger {
       }
       this.db
         .prepare(
-          `INSERT INTO sync_lag_samples (id, start_at, created_at, first_seen_at, lag_hours) VALUES (?,?,?,?,?)
+          `INSERT INTO sync_lag_samples (id, start_at, created_at, first_seen_at, lag_hours, first_seen_by) VALUES (?,?,?,?,?,?)
            ON CONFLICT(id) DO UPDATE SET start_at=excluded.start_at, created_at=excluded.created_at,
-           first_seen_at=excluded.first_seen_at, lag_hours=excluded.lag_hours`,
+           first_seen_at=excluded.first_seen_at, lag_hours=excluded.lag_hours, first_seen_by=excluded.first_seen_by`,
         )
-        .run(m.id, m.startAt, m.createdAt, m.firstSeenAt, hoursBetween(m.startAt, m.firstSeenAt));
+        .run(m.id, m.startAt, m.createdAt, m.firstSeenAt, hoursBetween(m.startAt, m.firstSeenAt), m.firstSeenBy);
     });
     tx();
   }

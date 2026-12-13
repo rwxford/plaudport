@@ -11,7 +11,7 @@ import { readRecording } from "../archive/revision.js";
 import { Ledger } from "../ledger/db.js";
 import { FakePlaud, fakeRecording, fullArtifacts, type FakeFixture } from "../testing/fakePlaud.js";
 import { tempRoot } from "../testing/fixtures.js";
-import { computeWindow, EXIT, runPull, type PullOptions } from "./pull.js";
+import { computeWindow, discoveryKind, EXIT, runPull, type PullOptions } from "./pull.js";
 
 // P0-PLAN T7 + T8 (FR1, FR1a–d, FR3; C1, C2, C6, R2-2, R2-3, R3-2) on the fake server.
 
@@ -67,6 +67,17 @@ test("window: overlap from the newest known recording, --since/--until, --all", 
   assert.equal(computeWindow({ reconcile: true }, null, 14, T).from, "1970-01-01");
 });
 
+test("discovery kind (issue #13): only a plain pull inside its own overlap window is 'ordinary'", () => {
+  const base = "2026-11-01T10:00:00.000Z"; // ordinary window from 2026-10-17
+  assert.equal(discoveryKind({}, base, 14, T)("2026-10-17T00:00:00.000Z"), "ordinary");
+  assert.equal(discoveryKind({}, base, 14, T)("2026-10-16T23:59:59.000Z"), "resumed");
+  assert.equal(discoveryKind({}, null, 14, T)("2026-11-04T09:00:00.000Z"), "initial");
+  assert.equal(discoveryKind({ since: "2026-11-01" }, base, 14, T)("2026-11-04T09:00:00.000Z"), "range");
+  assert.equal(discoveryKind({ until: "2026-11-04" }, base, 14, T)("2026-11-04T09:00:00.000Z"), "range");
+  assert.equal(discoveryKind({ all: true }, base, 14, T)("2026-11-04T09:00:00.000Z"), "all");
+  assert.equal(discoveryKind({ reconcile: true, since: "2026-11-01" }, base, 14, T)("2026-11-04T09:00:00.000Z"), "reconcile");
+});
+
 test("first pull archives audio (sha256 verified) and every Plaud artifact; empty highlights resolve absent", async () => {
   const recs = [1, 2, 3].map((n) => fakeRecording(n, `2026-11-0${n}T09:00:00`));
   recs[2]!.artifacts = { ...fullArtifacts(), highlights: { items: [{ time: 12000 }] } }; // FR3: a pressed button
@@ -107,6 +118,8 @@ test("a late-synced recording is discovered by the overlap window (FR1a)", async
   assert.equal(h.row(late.id).row?.audio_state, "audio_ok");
   const lag = h.row(late.id).row!;
   assert.ok(Date.parse(lag.first_seen_at) - Date.parse(lag.start_at) > 12 * 3600_000);
+  assert.equal(h.manifest(late.id).manifest.firstSeenBy, "ordinary");
+  assert.equal(h.manifest(early.id).manifest.firstSeenBy, "range");
 });
 
 test("a failed download is retried by id on a later run (FR1c)", async () => {
