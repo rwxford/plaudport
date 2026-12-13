@@ -5,6 +5,7 @@ import type { PipelineConfig } from "../config.js";
 import { AUDIO, absDir, ledgerPath, META, recordingRelDir, reportsDir } from "../archive/layout.js";
 import { ensureDirDurable } from "../archive/fsx.js";
 import { ArchiveClaimedError, ArchiveLock } from "../archive/lock.js";
+import { assertStateFor, StateDirError } from "../archive/statePaths.js";
 import { ARTIFACT_FILE, ARTIFACTS, parseManifest, type Artifact, type Manifest } from "../archive/manifest.js";
 import {
   allocateRev,
@@ -198,13 +199,13 @@ function blank(runId: string, kind: "pull" | "reconcile", startedAt: string, dry
 /**
  * A reconciliation must cover the whole library, so a bound that would make a
  * clean result mean less than that is refused (Codex review of 3a7406e, F3).
- * `--since` is allowed only with `--compare-only`, where it scopes the check
- * and the report says so.
+ * `--since` and `--until` are allowed only with `--compare-only`, where they
+ * scope the check (local days) and the report says so.
  */
 export function reconcileOptionError(opts: PullOptions): string | null {
   if (opts.compareOnly && !opts.reconcile) return "--compare-only only works with --reconcile";
   if (!opts.reconcile) return null;
-  if (opts.until) return "--reconcile always covers the whole library; --until is not allowed with it";
+  if (opts.until && !opts.compareOnly) return "--reconcile always covers the whole library; --until is allowed only with --compare-only";
   if (opts.since && !opts.compareOnly) {
     return "--reconcile always covers the whole library; to check only recent recordings use --reconcile --compare-only --since <date>";
   }
@@ -216,6 +217,11 @@ export interface ReconcileComparison {
   /** True only when no scope was given: a clean result covers the whole library. */
   fullLibrary: boolean;
   scopeSince: string | null;
+  /** Inclusive last local day of the scope (`--until`), or null. */
+  scopeUntil: string | null;
+  /** Listed by Plaud within the scope, and how many of those the archive holds. */
+  listedInScope: number;
+  archivedInScope: number;
   /** In Plaud, not in the archive: everywhere, then within the scope. */
   missing: number;
   missingInScope: number;
@@ -260,8 +266,11 @@ async function runCompare(
   const window = { from: EPOCH, to: addDays(day(now()), 1) };
   report.run.window = window;
   const cmp: ReconcileComparison = {
-    fullLibrary: !opts.since,
+    fullLibrary: !opts.since && !opts.until,
     scopeSince: opts.since ?? null,
+    scopeUntil: opts.until ?? null,
+    listedInScope: 0,
+    archivedInScope: 0,
     missing: 0,
     missingInScope: 0,
     missingByMonth: {},
@@ -280,15 +289,20 @@ async function runCompare(
       for (const it of items) {
         if (listed.has(it.id)) continue;
         listed.add(it.id);
-        if (archived.has(it.id)) continue;
-        cmp.missing++;
         // Days are LOCAL, like the MCP's own date filter (PRD §4): a
         // recording at 00:30 local time on the 15th is in --since <15th>
         // whatever its UTC date (Codex review of a76bb6a, F7).
         const ymd = localYmd(it.startAt);
+        const inScope = (!opts.since || ymd >= opts.since) && (!opts.until || ymd <= opts.until);
+        if (inScope) cmp.listedInScope++;
+        if (archived.has(it.id)) {
+          if (inScope) cmp.archivedInScope++;
+          continue;
+        }
+        cmp.missing++;
         const mo = ymd.slice(0, 7);
         cmp.missingByMonth[mo] = (cmp.missingByMonth[mo] ?? 0) + 1;
-        if (!opts.since || ymd >= opts.since) cmp.missingInScope++;
+        if (inScope) cmp.missingInScope++;
       }
     }
     for (const id of archived) if (!listed.has(id)) cmp.archivedNotListed++;
@@ -311,8 +325,9 @@ async function runCompare(
   log(
     c.fullLibrary
       ? `  FULL-LIBRARY reconciliation: ${c.missing} recording(s) in Plaud are missing from the archive`
-      : `  BOUNDED comparison (recordings on/after ${c.scopeSince}) — not a full-library reconciliation: ` +
-          `${c.missingInScope} missing in scope · ${c.missing - c.missingInScope} outside it (not archived by choice)`,
+      : `  BOUNDED comparison (recordings ${c.scopeSince ? `on/after ${c.scopeSince}` : ""}${c.scopeSince && c.scopeUntil ? " and " : ""}${c.scopeUntil ? `on/before ${c.scopeUntil}` : ""}) — not a full-library reconciliation: ` +
+          `${c.listedInScope} in Plaud in scope, ${c.archivedInScope} of them archived · ${c.missingInScope} missing in scope · ` +
+          `${c.missing - c.missingInScope} outside it (not archived by choice)`,
   );
   if (c.missing) log(`  missing by month: ${Object.entries(c.missingByMonth).sort().map(([m, n]) => `${m} ${n}`).join(", ")}`);
   log(`  in the archive but no longer listed by Plaud: ${c.archivedNotListed}`);
@@ -448,6 +463,17 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     log(invalid);
     return { exitCode: EXIT.error, report };
   }
+  // Split layout: the state dir must be safe (resolved paths) and serve THIS
+  // archive, before any command reads or writes it (Codex review of 03102c6, F2/F3).
+  try {
+    assertStateFor(root, cfg.stateDir);
+  } catch (e) {
+    if (!(e instanceof StateDirError)) throw e;
+    report.outcome = "error";
+    report.note = e.message;
+    log(e.message);
+    return { exitCode: EXIT.error, report };
+  }
   if (opts.reconcile && opts.compareOnly) return runCompare(opts, deps, report, now, log);
   const defectIds: string[] = [];
   const newIdList: string[] = [];
@@ -541,6 +567,12 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
   try {
     lock = ArchiveLock.tryAcquire(root, t0, cfg.stateDir);
   } catch (e) {
+    if (e instanceof StateDirError) {
+      report.outcome = "error";
+      report.note = e.message;
+      log(e.message);
+      return { exitCode: EXIT.error, report };
+    }
     if (!(e instanceof ArchiveClaimedError)) throw e;
     report.outcome = "busy";
     report.note = `archive claimed by another writer: ${e.message}`;

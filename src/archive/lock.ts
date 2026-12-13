@@ -1,10 +1,13 @@
 import Database from "better-sqlite3";
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, existsSync, fsyncSync, linkSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { ensureDirDurable, fsyncDir, writeFileAtomic } from "./fsx.js";
 import { archiveStateDir, defaultStateDir, lockDbPath, lockInfoPath } from "./layout.js";
+import { assertStatePaths, checkBinding, isSplit } from "./statePaths.js";
+
+export { isSplit };
 
 /**
  * The single-writer archive lock (P0-D8; PRD FR14b).
@@ -62,6 +65,12 @@ export class ArchiveLock {
     /** Internal: `claimArchive` takes the claim instead of checking it. */
     takeClaim = false,
   ): ArchiveLock | null {
+    const split = isSplit(root, stateDir);
+    // Resolved-path checks BEFORE anything is created (Codex review of 03102c6, F2).
+    if (split) assertStatePaths(root, stateDir);
+    // A claimed archive is written only by its claimant: refuse before creating
+    // a lock file anywhere (F1 — a legacy-mode command must not slip past it).
+    if (!takeClaim) refuseUnlessMine(readClaimState(root), split, stateDir);
     ensureDirDurable(stateDir);
     let db: Database.Database | null = null;
     try {
@@ -84,15 +93,30 @@ export class ArchiveLock {
     }
     const lock = new ArchiveLock(db, root, info);
     HELD.add(lock);
-    if (isSplit(root, stateDir)) {
-      try {
-        const claim = readClaim(root);
-        if (!claim || takeClaim) writeClaim(root, stateDir, now);
-        else if (claim.writerId !== writerId(stateDir)) throw new ArchiveClaimedError(claim);
-      } catch (e) {
-        lock.release();
-        throw e;
+    try {
+      if (split) {
+        checkBinding(root, stateDir, { create: true }); // one archive per state dir (F3)
+        if (takeClaim) replaceClaim(root, stateDir, now);
+        else {
+          const st = readClaimState(root);
+          // First claim: created atomically, never replacing one that appeared meanwhile.
+          if (st.kind === "none") {
+            TEST_HOOKS.beforeFirstClaim?.();
+            if (!createClaimExclusive(root, stateDir, now)) refuseUnlessMine(readClaimState(root), split, stateDir);
+          } else refuseUnlessMine(st, split, stateDir);
+        }
+        // A legacy-layout writer (lock inside the archive) may already be running.
+        if (legacyLockHeld(root)) {
+          lock.release();
+          return null;
+        }
+      } else {
+        // Legacy layout: a claim that appeared while we took the lock still wins.
+        refuseUnlessMine(readClaimState(root), split, stateDir);
       }
+    } catch (e) {
+      lock.release();
+      throw e;
     }
     return lock;
   }
@@ -157,14 +181,21 @@ export function probeLock(root: string, stateDir: string = defaultStateDir(root)
 
 /**
  * In split mode the lock sits in a local, unsynced state dir, so it cannot see
- * a writer on another Mac that syncs the same archive. The archive therefore
- * records which writer owns it: `<root>/.plaudport/writer.json`, holding an id
- * derived from this host's name and the absolute state dir (no secrets, no
- * paths). A writer whose id differs refuses to write until the owner moves the
- * claim deliberately (`plaudport doctor --claim-archive`). A synced folder has
- * no locking of its own, so this is the cross-machine half of single-writer
- * protection; it cannot stop two Macs that start at the same instant before
- * either claim has synced — the documented rule is still one writer.
+ * a writer that uses another state dir — another Mac syncing the same archive,
+ * or a command run without `PLAUDPORT_STATE_DIR`. The archive therefore records
+ * which writer owns it: `<root>/.plaudport/writer.json`, holding an id derived
+ * from this host's name and the absolute state dir (no secrets, no paths).
+ *
+ * - No claim: the legacy layout works as before; the first split-mode writer
+ *   creates the claim ATOMICALLY (hard link of a complete file), so two
+ *   first-time writers cannot both win and an existing claim is never replaced.
+ * - A claim: only that writer may write. A different state dir, or a command
+ *   with no state dir (legacy layout), is refused — before it creates a lock.
+ * - An unreadable claim: everyone is refused; the owner decides.
+ * - Moving the claim is deliberate: `plaudport doctor --claim-archive`.
+ *
+ * iCloud cannot coordinate two Macs that claim at the same instant before
+ * either claim has synced; the one-writer operating rule still applies.
  */
 export interface WriterClaim {
   schema: 1;
@@ -173,11 +204,19 @@ export interface WriterClaim {
   claimedAt: string;
 }
 
+type ClaimState = { kind: "none" } | { kind: "ok"; claim: WriterClaim } | { kind: "unreadable" };
+
 export class ArchiveClaimedError extends Error {
-  constructor(readonly claim: WriterClaim) {
+  constructor(readonly claim: WriterClaim | null, reason: "other-writer" | "legacy-layout" | "unreadable") {
     super(
-      `this archive is claimed by another PlaudPort writer (host ${claim.host}, since ${claim.claimedAt}); ` +
-        "only one writer may use it. If that writer is retired, run `plaudport doctor --claim-archive` here",
+      reason === "unreadable"
+        ? "this archive's writer claim (.plaudport/writer.json) cannot be read, so no PlaudPort may write it; " +
+            "check the file (e.g. an iCloud conflict), then run `plaudport doctor --claim-archive` on the one writer"
+        : reason === "legacy-layout"
+          ? `this archive is claimed by a PlaudPort writer that keeps its state outside the archive (host ${claim!.host}, since ${claim!.claimedAt}); ` +
+            "set PLAUDPORT_STATE_DIR to that writer's state dir, or move the claim with `plaudport doctor --claim-archive`"
+          : `this archive is claimed by another PlaudPort writer (host ${claim!.host}, since ${claim!.claimedAt}); ` +
+            "only one writer may use it. If that writer is retired, run `plaudport doctor --claim-archive` here",
     );
     this.name = "ArchiveClaimedError";
   }
@@ -185,40 +224,94 @@ export class ArchiveClaimedError extends Error {
 
 const claimPath = (root: string) => join(archiveStateDir(root), "writer.json");
 
-export function isSplit(root: string, stateDir: string): boolean {
-  return resolve(stateDir) !== resolve(defaultStateDir(root));
-}
+/** Test seam: runs between "no claim yet" and creating the first one. */
+export const TEST_HOOKS: { beforeFirstClaim?: () => void } = {};
 
 export function writerId(stateDir: string, host = hostname()): string {
   return createHash("sha256").update(`${host}\0${resolve(stateDir)}`).digest("hex").slice(0, 16);
 }
 
-export function readClaim(root: string): WriterClaim | null {
+function readClaimState(root: string): ClaimState {
   const p = claimPath(root);
-  if (!existsSync(p)) return null;
+  if (!existsSync(p)) return { kind: "none" };
   try {
     const c = JSON.parse(readFileSync(p, "utf8")) as WriterClaim;
-    return c.schema === 1 && typeof c.writerId === "string" ? c : null;
+    return c && c.schema === 1 && typeof c.writerId === "string" && typeof c.host === "string" ? { kind: "ok", claim: c } : { kind: "unreadable" };
   } catch {
-    return null;
+    return { kind: "unreadable" };
   }
 }
 
-function writeClaim(root: string, stateDir: string, now: Date): WriterClaim {
+export function readClaim(root: string): WriterClaim | null {
+  const s = readClaimState(root);
+  return s.kind === "ok" ? s.claim : null;
+}
+
+/** For doctor: the claim, or that one exists but cannot be read. */
+export function inspectClaim(root: string): WriterClaim | "unreadable" | null {
+  const s = readClaimState(root);
+  return s.kind === "ok" ? s.claim : s.kind === "unreadable" ? "unreadable" : null;
+}
+
+function refuseUnlessMine(st: ClaimState, split: boolean, stateDir: string): void {
+  if (st.kind === "none") return;
+  if (st.kind === "unreadable") throw new ArchiveClaimedError(null, "unreadable");
+  if (!split) throw new ArchiveClaimedError(st.claim, "legacy-layout");
+  if (st.claim.writerId !== writerId(stateDir)) throw new ArchiveClaimedError(st.claim, "other-writer");
+}
+
+function claimJson(stateDir: string, now: Date): string {
   const c: WriterClaim = { schema: 1, writerId: writerId(stateDir), host: hostname(), claimedAt: now.toISOString() };
+  return JSON.stringify(c, null, 2) + "\n";
+}
+
+/** Create the first claim; false if one already exists (never replaced). */
+function createClaimExclusive(root: string, stateDir: string, now: Date): boolean {
   ensureDirDurable(archiveStateDir(root));
-  writeFileAtomic(claimPath(root), JSON.stringify(c, null, 2) + "\n");
+  const tmp = `${claimPath(root)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  const fd = openSync(tmp, "wx", 0o644);
+  try {
+    writeSync(fd, claimJson(stateDir, now));
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    linkSync(tmp, claimPath(root)); // atomic; fails if a claim exists
+    fsyncDir(archiveStateDir(root));
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw e;
+  } finally {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/** Deliberate move of the claim (`doctor --claim-archive`): replaces atomically. */
+function replaceClaim(root: string, stateDir: string, now: Date): void {
+  ensureDirDurable(archiveStateDir(root));
+  writeFileAtomic(claimPath(root), claimJson(stateDir, now));
   fsyncDir(archiveStateDir(root));
-  return c;
+}
+
+/** Is a legacy-layout writer (lock inside the archive) running? Never creates the file. */
+function legacyLockHeld(root: string): boolean {
+  if (!existsSync(lockDbPath(root))) return false;
+  return probeLock(root).held;
 }
 
 /**
  * Make this writer the archive's writer (split mode). Takes the local lock so
- * it never races this Mac's own pull; the owner asserts no other Mac writes.
+ * it never races this Mac's own pull; the owner asserts no other writer runs.
  */
-export function claimArchive(root: string, stateDir: string, now: Date = new Date()): { claim: WriterClaim; previous: WriterClaim | null } | "busy" {
+export function claimArchive(root: string, stateDir: string, now: Date = new Date()): { claim: WriterClaim; previous: WriterClaim | "unreadable" | null } | "busy" {
   if (!isSplit(root, stateDir)) throw new Error("--claim-archive only applies with PLAUDPORT_STATE_DIR set (split layout)");
-  const previous = readClaim(root);
+  const previous = inspectClaim(root);
   const lock = ArchiveLock.tryAcquire(root, now, stateDir, true);
   if (!lock) return "busy";
   lock.release();

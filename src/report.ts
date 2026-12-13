@@ -3,6 +3,7 @@ import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { absDir, AUDIO, ledgerPath } from "./archive/layout.js";
 import { Ledger } from "./ledger/db.js";
+import { assertStateFor } from "./archive/statePaths.js";
 
 /**
  * `plaudport report` (PRD FR22, partial; P0-PLAN T9 and §7 "§13 defaults P0
@@ -73,6 +74,7 @@ export async function buildReport(
     rand?: () => number;
   },
 ): Promise<Report | null> {
+  if (opts.stateDir) assertStateFor(root, opts.stateDir); // split layout: safe paths, bound to this archive
   if (!existsSync(ledgerPath(root, opts.stateDir))) return null;
   const l = new Ledger(ledgerPath(root, opts.stateDir), { readonly: true });
   try {

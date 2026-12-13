@@ -27,7 +27,7 @@ share import and the upload path (`UPLOAD-API.md`) become sub-features of this o
 | v11 | 2026-12-09 | §4 records Plaud 4.0 facts from the first live runs: presigned audio is served from `prod-plaud-content-storage.s3-accelerate.amazonaws.com` (default allowlist updated); `@plaud-ai/mcp` 0.3.15–0.3.18 add a V2 recording service and call P0's tools legacy; listing items gain `is_team_file` and `contributed_at` | P0 live gate (owner); see `P0-GATE.md` |
 | v12 | 2026-12-09 | FR1a: the overlap window reaches back from the newest recording seen by a **completed** listing, and an unfinished listing's range is resumed by the next ordinary pull (an interrupted newest-first listing must not advance the window past recordings it never reached) | Private review of PR #12 at `95fcf41`, finding 1 |
 | v13 | 2026-12-10 | FR14b: a recording dir without a manifest is an *interrupted initialization* only if it holds nothing but initialization debris; one with audio or later revisions is an **orphaned established recording**, never modified or deleted, reported and not indexed. FR1b: a failed artifact fetch is not a check; each artifact is fetched and saved independently, and an artifact never successfully fetched does not age out | Private re-review of PR #12 at `26b65cb`, findings 1–2 |
-| v15 | 2026-12-13 | D9: the owner keeps the archive in **iCloud Drive** (`~/Documents/PlaudPort Archive`). FR14a: a synced archive root needs `PLAUDPORT_STATE_DIR` — ledger, writer lock, run reports and gate scratch on an unsynced local path; the archive carries recordings, manifests, revisions, discovery coverage and a writer claim; one writer per archive. NFR2 scoped to PlaudPort's own traffic, with the iCloud storage decision recorded in §8; O9 added (policy for customer audio in iCloud) | Owner decision; split-state PR (see `docs/ICLOUD-ARCHIVE.md`) |
+| v15 | 2026-12-13 | (Revised after Codex review of the split-state PR at `03102c6`: claim enforced on legacy-layout commands, atomic first claim, unreadable claim refuses; resolved-path checks; one state dir per archive; compare-only `--until`.) D9: the owner keeps the archive in **iCloud Drive** (`~/Documents/PlaudPort Archive`). FR14a: a synced archive root needs `PLAUDPORT_STATE_DIR` — ledger, writer lock, run reports and gate scratch on an unsynced local path; the archive carries recordings, manifests, revisions, discovery coverage and a writer claim; one writer per archive. NFR2 scoped to PlaudPort's own traffic, with the iCloud storage decision recorded in §8; O9 added (policy for customer audio in iCloud) | Owner decision; split-state PR (see `docs/ICLOUD-ARCHIVE.md`) |
 | v14 | 2026-12-11 | §4: the package fetches `data_link` bodies itself and filters their hosts only when `PLAUD_DATA_LINK_ALLOWED_HOSTS` is set; PlaudPort passes its validated allowlist (NFR2). FR1a/FR1d: a listing that repeats a full page or never ends is an error, never a completed listing; compare-only membership comes from a read-only manifest scan (a recording counts only if a retained revision verifies) and its `--since` uses the MCP's local day | Codex review of PR #12 at `a76bb6a`, findings 1, 3, 6, 7 |
 
 **Review process.** Each revision is reviewed by a model other than the one
@@ -356,6 +356,12 @@ Phase 2, still blocked on a credential).
     excludes a second process on the Mac that holds the state dir; the claim
     makes a writer with a different state dir (another Mac) refuse to write
     until the owner moves the claim deliberately (`doctor --claim-archive`).
+    The claim is enforced on every writer — a command without
+    `PLAUDPORT_STATE_DIR` is refused on a claimed archive, the first claim is
+    created atomically and never replaces another, and an unreadable claim
+    refuses all writers. State-dir checks use resolved paths (symlinks) and
+    path components; one state dir serves one archive (`archive.json`), and
+    every command refuses another.
     `doctor` fails a state dir that may be synced and warns when a legacy
     archive (state inside it) may be synced. A pull never reads archived
     audio, so audio iCloud has offloaded is neither re-downloaded nor

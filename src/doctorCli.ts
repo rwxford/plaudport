@@ -22,9 +22,11 @@ if (argv.includes("--claim-archive")) {
       process.exit(3);
     }
     console.log(
-      r.previous && r.previous.writerId !== r.claim.writerId
-        ? `Archive claimed for this Mac (was: host ${r.previous.host}, since ${r.previous.claimedAt}).\n`
-        : "Archive claimed for this Mac.\n",
+      r.previous === "unreadable"
+        ? "Archive claimed for this Mac (the previous claim could not be read).\n"
+        : r.previous && r.previous.writerId !== r.claim.writerId
+          ? `Archive claimed for this Mac (was: host ${r.previous.host}, since ${r.previous.claimedAt}).\n`
+          : "Archive claimed for this Mac.\n",
     );
   } catch (e) {
     console.error((e as Error).message);

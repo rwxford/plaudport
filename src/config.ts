@@ -2,8 +2,9 @@ import { loadEnvFile, unwrapValue } from "./env.js";
 import { hostnameOf } from "./hostname.js";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { defaultStateDir } from "./archive/layout.js";
+import { statePathErrors } from "./archive/statePaths.js";
 import { z } from "zod";
 
 /**
@@ -115,12 +116,6 @@ export function expandHome(p: string, home = homedir()): string {
   return p;
 }
 
-/** True when `child` is `parent` or lies inside it. */
-function within(parent: string, child: string): boolean {
-  const r = relative(resolve(parent), resolve(child));
-  return r === "" || (!r.startsWith("..") && !isAbsolute(r));
-}
-
 export function parsePipelineSettings(
   env: Record<string, string | undefined>,
   home = homedir(),
@@ -134,10 +129,9 @@ export function parsePipelineSettings(
   if (rawState) {
     const s = expandHome(rawState, home);
     if (!isAbsolute(s)) return { ok: false, errors: ["PLAUDPORT_STATE_DIR: must be an absolute path (or start with ~/)"] };
-    if (within(archiveRoot, s)) {
-      return { ok: false, errors: ["PLAUDPORT_STATE_DIR: must be outside PLAUDPORT_ARCHIVE_ROOT (leave it unset to keep state inside the archive)"] };
-    }
-    if (within(s, archiveRoot)) return { ok: false, errors: ["PLAUDPORT_STATE_DIR: must not contain PLAUDPORT_ARCHIVE_ROOT"] };
+    // Judged on resolved paths and by path component (symlinks, `..name`).
+    const errs = statePathErrors(archiveRoot, s, home);
+    if (errs.length) return { ok: false, errors: errs };
     stateDir = resolve(s);
   }
   return {

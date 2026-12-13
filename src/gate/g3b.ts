@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultStateDir, gateDir, ledgerPath } from "../archive/layout.js";
+import { assertStateFor } from "../archive/statePaths.js";
 import { Ledger } from "../ledger/db.js";
 import { DownloadError, downloadToPart } from "../pull/download.js";
 import type { RecordingSource } from "../sources/types.js";
@@ -37,6 +38,7 @@ export async function g3bStart(
   now = new Date(),
   stateDir: string = defaultStateDir(root),
 ): Promise<{ issuedAt: string; finishAfter: string }> {
+  assertStateFor(root, stateDir); // the kept URL must land in THIS archive's local state, never the synced tree
   if (!existsSync(ledgerPath(root, stateDir))) throw new Error("no archive yet — run `plaudport pull` first");
   const l = new Ledger(ledgerPath(root, stateDir), { readonly: true });
   const row = l.db.prepare("SELECT id FROM recordings WHERE audio_state='audio_ok' ORDER BY start_at DESC LIMIT 1").get() as { id: string } | undefined;
@@ -65,6 +67,7 @@ export async function g3bFinish(
   opts: { isAllowedHost: (h: string) => boolean; now?: Date; minAgeHours?: number; stateDir?: string },
 ): Promise<G3bResult> {
   const stateDir = opts.stateDir ?? defaultStateDir(root);
+  assertStateFor(root, stateDir);
   if (!existsSync(keptPath(root, stateDir))) throw new Error("nothing kept — run `plaudport gate g3b start` first");
   const kept = JSON.parse(readFileSync(keptPath(root, stateDir), "utf8")) as Kept;
   const now = opts.now ?? new Date();

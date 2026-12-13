@@ -42,6 +42,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((e) => {
-  console.error(`report failed: ${(e as Error).name}`);
+  // A state-dir refusal is a plain, path-free sentence; other errors show only their class.
+  console.error((e as Error).name === "StateDirError" ? (e as Error).message : `report failed: ${(e as Error).name}`);
   process.exit(1);
 });

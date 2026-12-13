@@ -104,13 +104,19 @@ Evidence class **b** (owner's Mac, live account). It covers the storage workflow
 only and does not stand in for the full-library G1c or G6. The steps (P1–P10)
 are in [`ICLOUD-ARCHIVE.md`](ICLOUD-ARCHIVE.md#pilot-before-any-migration).
 
+- **On hold:** until the split-state PR's review approves its exact head
+  (Codex requested changes at `03102c6`).
 - **Archive:** a separate test archive at `~/Documents/PlaudPort Pilot`, with
   its state in `~/Library/Application Support/PlaudPort/pilot-state`. The
   existing archive is untouched.
 - **Prerequisites:**
   - Desktop & Documents in iCloud Drive is on;
-  - the owner approves a small date range D;
-  - the split-state PR is checked out.
+  - D is proposed as **2026-12-11** (owner, 2026-12-13);
+  - while O9 is open, the owner confirms D's recordings may be stored in
+    iCloud, or uses synthetic or test recordings;
+  - the split-state PR is checked out at the approved head.
+- **Bounded:** every writing step is limited to D. Compare-only uses
+  `--since D --until D`.
 - **Automated (class a), done:** `src/stateDir.test.ts` covers
   - the legacy and split layouts;
   - no SQLite, lock, report or gate files in the archive;

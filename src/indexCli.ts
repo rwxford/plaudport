@@ -21,7 +21,7 @@ try {
   lock = ArchiveLock.tryAcquire(cfg.archiveRoot, new Date(), cfg.stateDir);
 } catch (e) {
   console.error((e as Error).message);
-  process.exit(3);
+  process.exit((e as Error).name === "ArchiveClaimedError" ? 3 : 1);
 }
 if (!lock) {
   console.error("archive busy: another PlaudPort process holds the archive lock");

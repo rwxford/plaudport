@@ -30,7 +30,15 @@ write and doesn't honour POSIX locks. `doctor` warns about it.
 `~/Documents` is synced to iCloud only when **System Settings → Apple Account →
 iCloud → iCloud Drive → Desktop & Documents Folders** is on. `doctor` can't
 tell from the path whether it is on, so it treats Documents, Desktop and iCloud
-Drive as "may be synced". It **fails** a state dir in any of them.
+Drive as "may be synced". A state dir in any of them is refused, by `doctor`
+and by every command. The check uses **resolved** paths: a state dir that looks
+local but is a symlink into Documents or into the archive is refused too, and
+so is a directory inside the archive with an unusual name such as `..state`.
+
+**One state dir per archive.** The first writer records which archive the state
+dir serves (`archive.json` in the state dir). Every command then refuses a
+different archive instead of mixing two archives into one ledger. Give each
+archive (for example the pilot) its own `PLAUDPORT_STATE_DIR`.
 
 ## One writer per archive
 
@@ -38,9 +46,16 @@ Drive as "may be synced". It **fails** a state dir in any of them.
   rebuild`, or `doctor --claim-archive`) while one is running. Exit code 3:
   "archive busy".
 - Across Macs, iCloud has no locking. The first pull records a **writer
-  claim** in the archive. A PlaudPort with a different state dir, for example
-  on another Mac, refuses to write (exit 3, "claimed by another writer") and
-  changes nothing.
+  claim** in the archive. That first claim is created atomically, so two
+  first-time writers can't both win, and it never replaces an existing claim.
+- After that, only the claimant writes. These are refused (exit 3) before they
+  create anything:
+  - a PlaudPort with a different state dir, for example on another Mac;
+  - a command run **without** `PLAUDPORT_STATE_DIR` (the legacy layout);
+  - any writer, when the claim file can't be read, for example after an
+    iCloud conflict.
+- A split-layout writer also waits while a legacy-layout writer holds the
+  lock inside the archive.
 - To move the archive to a new writer (a new Mac, or a renamed one), retire the
   old writer first, then run `plaudport doctor --claim-archive` on the new
   one.
@@ -95,7 +110,15 @@ export PLAUDPORT_ARCHIVE_ROOT="$HOME/Documents/PlaudPort Pilot"
 export PLAUDPORT_STATE_DIR="$HOME/Library/Application Support/PlaudPort/pilot-state"
 ```
 
-`D` is a small owner-approved date range: one day with a few recordings.
+**Hold:** the live pilot is on hold until the PR's review approves the exact
+head.
+
+`D` is a small owner-approved date range: one day with a few recordings
+(proposed: **2026-12-11**). **Prerequisite while O9 is open:** the owner
+confirms that every recording on D may be stored in iCloud Drive (for example,
+no customer meetings), or uses a day holding only synthetic or test
+recordings. Every command below that writes is bounded to D, so nothing from
+another day is uploaded.
 
 | # | Step | Command / action | Pass when |
 |---|---|---|---|
@@ -105,8 +128,8 @@ export PLAUDPORT_STATE_DIR="$HOME/Library/Application Support/PlaudPort/pilot-st
 | P4 | Nothing local in the synced tree | `find "$PLAUDPORT_ARCHIVE_ROOT" \( -name '*.sqlite*' -o -name lock -o -path '*/reports/*' -o -path '*/gate/*' \) \| wc -l` | `0` |
 | P5 | Uploaded | Finder → Documents → PlaudPort Pilot | no "uploading" status on any file |
 | P6 | Offload | Finder: select the pilot `audio.mp3` files → right-click → **Remove Download**; then `ls -lO "$PLAUDPORT_ARCHIVE_ROOT"/*/*/*/audio.mp3 \| grep -c dataless` | count = *n* |
-| P7 | Second pull with audio offloaded | `npm run pull` | new 0; audio 0 ok / 0 failed (nothing re-downloaded); `ls -lO … \| grep -c dataless` still *n* |
-| P8 | Nothing reported missing | `npm run pull -- --reconcile --compare-only --since D` | 0 missing in scope; no duplicate folders (`ls "$PLAUDPORT_ARCHIVE_ROOT"/*/* \| wc -l` unchanged) |
+| P7 | Second pull with audio offloaded (bounded to D) | `npm run pull -- --since D --until D` | new 0; audio 0 ok / 0 failed (nothing re-downloaded); `ls -lO … \| grep -c dataless` still *n* |
+| P8 | Membership for exactly D | `npm run pull -- --reconcile --compare-only --since D --until D` (writes nothing) | *n* in Plaud in scope, *n* archived, 0 missing in scope; no duplicate folders (`ls "$PLAUDPORT_ARCHIVE_ROOT"/*/* \| wc -l` unchanged) |
 | P9 | Retrieve a sample and re-verify | `npm run report -- --verify-audio 3` | 3/3 match (those files download again) |
 | P10 | Rebuild into a fresh local ledger | `mv "$PLAUDPORT_STATE_DIR" "$PLAUDPORT_STATE_DIR.bak"`, then `npm run index -- rebuild`, then `npm run report` | rebuilt *n* indexed, 0 corrupt; report counts as before |
 

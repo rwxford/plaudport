@@ -1,9 +1,12 @@
 import { existsSync, readFileSync, statfsSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { PipelineConfig } from "./config.js";
 import { describeGap, readTokenExpiry } from "./jwt.js";
-import { isSplit, probeLock, readClaim, writerId, type LockInfo, type WriterClaim } from "./archive/lock.js";
+import { inspectClaim, probeLock, writerId, type LockInfo, type WriterClaim } from "./archive/lock.js";
+import { maybeSynced, readBinding, resolveReal, statePathErrors } from "./archive/statePaths.js";
+
+export { maybeSynced };
 import { installedVersion, resolveEntry } from "./sources/plaudMcp.js";
 
 /**
@@ -31,9 +34,13 @@ export interface DoctorEnv {
   readFile: (path: string) => string | null;
   freeBytes: (path: string) => number | null;
   probeLock: (root: string, stateDir: string) => { held: boolean; info: LockInfo | null; leftoverFile: boolean };
-  /** The archive's writer claim (split layout), or null. */
-  readClaim: (root: string) => WriterClaim | null;
+  /** The archive's writer claim, "unreadable", or null. */
+  readClaim: (root: string) => WriterClaim | "unreadable" | null;
   writerId: (stateDir: string) => string;
+  /** Problems with the split-layout state dir, judged on resolved paths. */
+  statePathErrors: (root: string, stateDir: string, home: string) => string[];
+  /** Which archive the state dir serves: matches, other, unreadable, or none yet. */
+  binding: (root: string, stateDir: string) => "matches" | "other" | "unreadable" | "none";
 }
 
 /** `nativeSqliteOk` is passed in so this module never loads the native addon itself. */
@@ -59,24 +66,16 @@ export function defaultDoctorEnv(cfg: PipelineConfig, nativeSqliteOk: () => bool
       }
     },
     probeLock: (root, stateDir) => (existsSync(stateDir) ? probeLock(root, stateDir) : { held: false, info: null, leftoverFile: false }),
-    readClaim: (root) => (existsSync(root) ? readClaim(root) : null),
+    readClaim: (root) => (existsSync(root) ? inspectClaim(root) : null),
     writerId: (stateDir) => writerId(stateDir),
+    statePathErrors: (root, stateDir, home) => statePathErrors(root, stateDir, home),
+    binding: (root, stateDir) => {
+      const b = readBinding(stateDir);
+      if (b === null) return "none";
+      if (b === "unreadable") return "unreadable";
+      return b.archiveRoot === resolveReal(root) ? "matches" : "other";
+    },
   };
-}
-
-/**
- * Folders macOS may sync to iCloud Drive: iCloud Drive itself, and Desktop and
- * Documents (synced when "Desktop & Documents Folders" is on, which a path
- * alone cannot tell). SQLite databases and the writer lock must never live in
- * one: a sync client copies files mid-write and has no POSIX locks.
- */
-export function maybeSynced(path: string, home: string): boolean {
-  const p = resolve(path);
-  const under = (d: string) => {
-    const r = relative(resolve(d), p);
-    return r === "" || (!r.startsWith("..") && !isAbsolute(r));
-  };
-  return [join(home, "Library", "Mobile Documents"), join(home, "Documents"), join(home, "Desktop")].some(under);
 }
 
 /** Is a path on the boot volume? (macOS: anything not under /Volumes/.) */
@@ -153,15 +152,18 @@ export function runDoctor(env: DoctorEnv): { checks: Check[]; ok: boolean } {
   }
 
   // Archive lock (R7): surfaced, never broken.
-  // Local state: ledger, lock, reports, gate scratch (PLAUDPORT_STATE_DIR).
+  // Local state: ledger, lock, reports, gate scratch (PLAUDPORT_STATE_DIR),
+  // judged on resolved paths (symlinks) — Codex review of 03102c6, F2.
+  const claim = env.readClaim(root);
   if (cfg.splitState) {
-    if (maybeSynced(cfg.stateDir, env.home)) {
-      add("Local state", "fail", `${cfg.stateDir} may be synced (iCloud Drive, Documents or Desktop) — the ledger and lock must be on an unsynced local path, e.g. ~/Library/Application Support/PlaudPort/state`);
-    } else {
-      add("Local state", "ok", `${cfg.stateDir} (ledger, lock, reports; outside the archive)`);
-    }
-    const claim = env.readClaim(root);
+    const errs = env.statePathErrors(root, cfg.stateDir, env.home);
+    const bound = env.binding(root, cfg.stateDir);
+    if (errs.length) add("Local state", "fail", `${cfg.stateDir}: ${errs.join("; ")}`);
+    else if (bound === "other") add("Local state", "fail", `${cfg.stateDir} already serves a different archive — use one state dir per archive`);
+    else if (bound === "unreadable") add("Local state", "fail", `${cfg.stateDir}: its archive binding (archive.json) cannot be read`);
+    else add("Local state", "ok", `${cfg.stateDir} (ledger, lock, reports; outside the archive)`);
     if (!claim) add("Archive writer", "ok", "unclaimed — the next pull claims it for this Mac");
+    else if (claim === "unreadable") add("Archive writer", "fail", "the archive's writer claim cannot be read — no PlaudPort may write it until `plaudport doctor --claim-archive`");
     else if (claim.writerId === env.writerId(cfg.stateDir)) add("Archive writer", "ok", `this Mac (claimed ${claim.claimedAt})`);
     else
       add(
@@ -169,10 +171,21 @@ export function runDoctor(env: DoctorEnv): { checks: Check[]; ok: boolean } {
         "fail",
         `claimed by another writer (host ${claim.host}, since ${claim.claimedAt}); only one writer may use the archive. If it is retired, run \`plaudport doctor --claim-archive\``,
       );
-  } else if (maybeSynced(root, env.home)) {
-    add("Local state", "warn", `the ledger and lock are inside an archive that may be synced (${root}) — set PLAUDPORT_STATE_DIR to an unsynced local directory`);
   } else {
-    add("Local state", "ok", `inside the archive (${join(root, ".plaudport")})`);
+    if (maybeSynced(root, env.home)) {
+      add("Local state", "warn", `the ledger and lock are inside an archive that may be synced (${root}) — set PLAUDPORT_STATE_DIR to an unsynced local directory`);
+    } else {
+      add("Local state", "ok", `inside the archive (${join(root, ".plaudport")})`);
+    }
+    if (claim) {
+      add(
+        "Archive writer",
+        "fail",
+        claim === "unreadable"
+          ? "the archive's writer claim cannot be read — no PlaudPort may write it"
+          : `claimed by a writer with its state outside the archive (host ${claim.host}); this command has no PLAUDPORT_STATE_DIR and would be refused`,
+      );
+    }
   }
 
   const lk = env.probeLock(root, cfg.stateDir);

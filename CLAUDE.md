@@ -90,9 +90,15 @@ sections cited. These are the rules an agent most often breaks by accident:
 - **No embeddings in the archive, ever.** All embeddings, enrolled and
   per-recording, live in the encrypted, owner-only biometric store outside
   the archive root (FR10). The archive carries outcomes and scores only.
-- **No audio leaves the Mac** except to Plaud, or to a cloud STT engine when
-  both `PLAUDPORT_ALLOW_CLOUD_STT=true` and the run passes `--cloud` (FR5,
-  NFR2). Every outbound host must be in the allowlist.
+- **No audio leaves the Mac** in PlaudPort's own traffic, except to Plaud, or to a
+  cloud STT engine when both `PLAUDPORT_ALLOW_CLOUD_STT=true` and the run
+  passes `--cloud` (FR5, NFR2). Every outbound host must be in the allowlist.
+  Where the owner keeps the archive root is a separate, owner-managed storage
+  decision (D9: iCloud Drive, synced by macOS, not by PlaudPort). With a
+  synced archive the ledger, lock, signed URLs and credentials stay out of it
+  (`PLAUDPORT_STATE_DIR`, FR14a), and nothing is added to it without the
+  owner's say: no pilots or migrations of customer recordings while O9 is
+  open.
 - **Archive writes are atomic at the revision level**: immutable revision
   directories, one manifest with `current` + `history` and per-artifact
   hashes, readers validate (FR14b). The SQLite index is derived and

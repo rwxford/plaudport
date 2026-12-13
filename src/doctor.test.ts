@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { statePathErrors } from "./archive/statePaths.js";
 import { test } from "node:test";
 import { parsePipelineSettings, type PipelineConfig } from "./config.js";
 import { onBootVolume, renderDoctor, runDoctor, type DoctorEnv } from "./doctor.js";
@@ -30,6 +31,8 @@ function env(over: Partial<DoctorEnv> = {}, cfgOver: Partial<PipelineConfig> = {
     probeLock: () => ({ held: false, info: null, leftoverFile: false }),
     readClaim: () => null,
     writerId: () => "me",
+    statePathErrors: (root, stateDir, home) => statePathErrors(root, stateDir, home),
+    binding: () => "none",
     ...over,
   };
 }

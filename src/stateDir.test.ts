@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { absDir, archiveStateDir, AUDIO, ledgerPath } from "./archive/layout.js";
-import { ArchiveClaimedError, ArchiveLock, claimArchive, readClaim } from "./archive/lock.js";
+import { ArchiveClaimedError, ArchiveLock, claimArchive, inspectClaim, readClaim, TEST_HOOKS } from "./archive/lock.js";
+import { StateDirError } from "./archive/statePaths.js";
+import { defaultDoctorEnv, runDoctor } from "./doctor.js";
+import { parsePullArgs } from "./pullCli.js";
 import { parsePipelineSettings, type PipelineConfig } from "./config.js";
 import { g3bStart } from "./gate/g3b.js";
 import { Ledger } from "./ledger/db.js";
@@ -220,4 +223,168 @@ test("split layout: offloaded audio (iCloud 'Remove Download') is neither re-dow
   assert.equal(cmp.exitCode, EXIT.ok);
   assert.equal(cmp.report.comparison?.missing, 0, "not reported missing");
   assert.equal(readdirSync(join(s.root, "2026", "11")).length, 3, "still one folder per recording");
+});
+
+// --- Codex review of 03102c6 ----------------------------------------------------
+
+const cfgFor = (root: string, stateDir?: string, home?: string): PipelineConfig => {
+  const p = parsePipelineSettings({ PLAUDPORT_ARCHIVE_ROOT: root, ...(stateDir ? { PLAUDPORT_STATE_DIR: stateDir } : {}) }, home);
+  assert.ok(p.ok, p.ok ? "" : p.errors.join("; "));
+  return (p as { config: PipelineConfig }).config;
+};
+
+test("[codex 03102c6 F1] a legacy-layout command cannot write a claimed archive, and creates no lock in it", async () => {
+  const s = setup();
+  await s.pull({ since: "2026-11-01" }, T); // split writer: claims the archive
+  const held = ArchiveLock.tryAcquire(s.root, T, s.stateDir)!; // and holds its lock
+  try {
+    assert.throws(() => ArchiveLock.tryAcquire(s.root), (e: unknown) => e instanceof ArchiveClaimedError && /PLAUDPORT_STATE_DIR/.test((e as Error).message));
+    const legacy = await s.pull({}, new Date(T.getTime() + H), cfgFor(s.root));
+    assert.equal(legacy.exitCode, EXIT.busy);
+    assert.match(legacy.report.note ?? "", /claimed/);
+  } finally {
+    held.release();
+  }
+  assert.throws(() => ArchiveLock.tryAcquire(s.root), ArchiveClaimedError, "refused also when the split writer is idle");
+  assert.deepEqual(walk(s.root).filter((f) => STATE_FILE.test(f)), [], "the refused legacy command created no lock or ledger in the archive");
+});
+
+test("[codex 03102c6 F1] a split writer refuses while a legacy-layout writer holds the in-archive lock; afterwards the claim wins", async () => {
+  const s = setup();
+  const h = holder(["hold", s.root]); // legacy layout: lock inside the archive, no claim yet
+  try {
+    assert.equal(await h.line, "HELD");
+    assert.equal(ArchiveLock.tryAcquire(s.root, T, s.stateDir), null, "busy while the legacy writer runs");
+  } finally {
+    h.proc.kill("SIGKILL");
+    await new Promise((r) => h.proc.on("exit", r));
+  }
+  assert.ok(readClaim(s.root), "the split writer's claim was recorded");
+  assert.throws(() => ArchiveLock.tryAcquire(s.root), ArchiveClaimedError, "the next legacy run is refused");
+  const ok = ArchiveLock.tryAcquire(s.root, T, s.stateDir);
+  assert.ok(ok);
+  ok!.release();
+});
+
+test("[codex 03102c6 F1] two first-time split writers interleaved: the first claim is created atomically and never replaced", () => {
+  const s = setup();
+  const otherState = join(s.home, "other-state");
+  let inner: ArchiveLock | null = null;
+  TEST_HOOKS.beforeFirstClaim = () => {
+    TEST_HOOKS.beforeFirstClaim = undefined;
+    inner = ArchiveLock.tryAcquire(s.root, T, otherState); // the other writer claims in between
+  };
+  try {
+    assert.throws(() => ArchiveLock.tryAcquire(s.root, T, s.stateDir), ArchiveClaimedError, "the loser is refused");
+  } finally {
+    TEST_HOOKS.beforeFirstClaim = undefined;
+    (inner as ArchiveLock | null)?.release();
+  }
+  assert.ok(inner, "the other writer won");
+  const c = inspectClaim(s.root);
+  assert.ok(c && c !== "unreadable");
+  assert.equal(readdirSync(archiveStateDir(s.root)).filter((n) => n.endsWith(".tmp")).length, 0, "no temp debris");
+  assert.throws(() => ArchiveLock.tryAcquire(s.root, T, s.stateDir), ArchiveClaimedError);
+});
+
+test("[codex 03102c6 F1] an unreadable claim refuses every writer until the owner moves it", async () => {
+  const s = setup();
+  await s.pull({ since: "2026-11-01" }, T);
+  writeFileSync(join(archiveStateDir(s.root), "writer.json"), "{ not json");
+  assert.throws(() => ArchiveLock.tryAcquire(s.root, T, s.stateDir), (e: unknown) => e instanceof ArchiveClaimedError && /cannot be read/.test((e as Error).message));
+  assert.throws(() => ArchiveLock.tryAcquire(s.root), ArchiveClaimedError);
+  assert.equal((await s.pull({}, new Date(T.getTime() + H))).exitCode, EXIT.busy);
+  const moved = claimArchive(s.root, s.stateDir, T);
+  assert.ok(moved !== "busy" && moved.previous === "unreadable");
+  assert.equal((await s.pull({}, new Date(T.getTime() + 2 * H))).exitCode, EXIT.ok);
+});
+
+test("[codex 03102c6 F2] symlinked or '..name' state dirs that resolve into the archive or a synced folder are refused before anything is written", () => {
+  const home = mkdtempSync(join(tmpdir(), "pp-home-"));
+  const root = join(home, "Documents", "PlaudPort Archive");
+  mkdirSync(root, { recursive: true });
+  mkdirSync(join(home, "Library", "Application Support"), { recursive: true });
+  // Looks local, resolves into Documents (synced).
+  symlinkSync(join(home, "Documents"), join(home, "Library", "Application Support", "docs-link"));
+  const viaDocs = join(home, "Library", "Application Support", "docs-link", "state");
+  // Looks local, resolves into the archive.
+  symlinkSync(root, join(home, "archive-link"));
+  const viaArchive = join(home, "archive-link", "state");
+  const dotdot = join(root, "..state"); // a literal child named "..state"
+  assert.equal(dotdot.startsWith(root + "/"), true);
+
+  const errs = (stateDir: string) => {
+    const p = parsePipelineSettings({ PLAUDPORT_ARCHIVE_ROOT: root, PLAUDPORT_STATE_DIR: stateDir }, home);
+    return p.ok ? "" : p.errors.join("; ");
+  };
+  assert.match(errs(viaDocs), /may be synced/);
+  assert.match(errs(viaArchive), /outside PLAUDPORT_ARCHIVE_ROOT/);
+  assert.match(errs(dotdot), /outside PLAUDPORT_ARCHIVE_ROOT/);
+
+  // Even if config were bypassed, the lock refuses before creating a file.
+  assert.throws(() => ArchiveLock.tryAcquire(root, T, viaArchive), StateDirError);
+  assert.equal(existsSync(join(root, "state")), false);
+  assert.throws(() => ArchiveLock.tryAcquire(root, T, dotdot), StateDirError);
+  assert.equal(existsSync(dotdot), false);
+
+  // Doctor judges the resolved path too.
+  const cfg = { ...cfgFor(join(home, "elsewhere-archive")), archiveRoot: root, stateDir: viaArchive, splitState: true };
+  const d = runDoctor(defaultDoctorEnv(cfg, () => true));
+  assert.equal(d.checks.find((c) => c.name === "Local state")?.status, "fail");
+});
+
+test("[codex 03102c6 F3] one state dir per archive: a second archive is refused at every entry point, and the first stays intact", async () => {
+  const a = setup();
+  const bRoot = join(a.home, "Documents", "Archive B");
+  const bCfg = { ...a.cfg, archiveRoot: bRoot }; // same PLAUDPORT_STATE_DIR
+  assert.equal((await a.pull({ since: "2026-11-01" }, T)).exitCode, EXIT.ok);
+  const before = await buildReport(a.root, { retryReportAfter: 3, overlapDays: 14, textTimeoutDays: 7, stateDir: a.stateDir });
+  assert.equal(before?.recordings, 3);
+
+  const pullB = await a.pull({ since: "2026-11-01" }, new Date(T.getTime() + H), bCfg);
+  assert.equal(pullB.exitCode, EXIT.error);
+  assert.match(pullB.report.note ?? "", /different archive/);
+  assert.equal(walk(bRoot).length, 0, "nothing written into archive B");
+  for (const o of [{ dryRun: true }, { reconcile: true, compareOnly: true }] as PullOptions[]) {
+    const r = await a.pull(o, new Date(T.getTime() + 2 * H), bCfg);
+    assert.equal(r.exitCode, EXIT.error, JSON.stringify(o));
+  }
+  await assert.rejects(() => buildReport(bRoot, { retryReportAfter: 3, overlapDays: 14, textTimeoutDays: 7, stateDir: a.stateDir }), StateDirError);
+  const src = await a.fake.open();
+  try {
+    await assert.rejects(() => g3bStart(bRoot, src, T, a.stateDir), StateDirError);
+  } finally {
+    await src.close();
+  }
+  assert.throws(() => ArchiveLock.tryAcquire(bRoot, T, a.stateDir), StateDirError);
+  const after = await buildReport(a.root, { retryReportAfter: 3, overlapDays: 14, textTimeoutDays: 7, stateDir: a.stateDir });
+  assert.equal(after?.recordings, 3, "archive A's report is not mixed with B");
+});
+
+test("[codex 03102c6 F4] pilot runs stay inside day D: bounded pulls never fetch the next day; compare-only --since D --until D checks exactly D", async () => {
+  const D = "2026-11-02";
+  const onD = fakeRecording(1, "2026-11-02T15:00:00");
+  const later = fakeRecording(2, "2026-11-03T15:00:00");
+  const fake = new FakePlaud({ recordings: [onD, later] });
+  const home = mkdtempSync(join(tmpdir(), "pp-home-"));
+  const cfg = cfgFor(join(home, "Documents", "PlaudPort Pilot"), join(home, "pilot-state"), home);
+  const pull = (o: PullOptions, now: Date) =>
+    runPull(o, { cfg, openSource: () => fake.open(), isAllowedHost: allow, now: () => now, rand: () => 0.5, log: () => {} });
+  assert.deepEqual(parsePullArgs(["--reconcile", "--compare-only", "--since", D, "--until", D]), { reconcile: true, compareOnly: true, since: D, until: D });
+  assert.throws(() => parsePullArgs(["--reconcile", "--until", D]), /whole library/);
+
+  const cmp0 = await pull({ reconcile: true, compareOnly: true, since: D, until: D }, T);
+  assert.equal(cmp0.exitCode, EXIT.defects, "before the pilot pull, D's recording is missing");
+  assert.equal(cmp0.report.comparison?.missingInScope, 1, "only D counts, not the later day");
+  assert.equal((await pull({ since: D, until: D }, T)).report.newIds, 1); // P2
+  const p7 = await pull({ since: D, until: D }, new Date(T.getTime() + H)); // P7, bounded
+  assert.equal(p7.report.newIds, 0);
+  assert.equal(p7.report.audio.attempted, 0);
+  const cmp = await pull({ reconcile: true, compareOnly: true, since: D, until: D }, new Date(T.getTime() + 2 * H)); // P8
+  assert.equal(cmp.exitCode, EXIT.ok);
+  assert.deepEqual(
+    { listed: cmp.report.comparison?.listedInScope, archived: cmp.report.comparison?.archivedInScope, missing: cmp.report.comparison?.missingInScope, full: cmp.report.comparison?.fullLibrary },
+    { listed: 1, archived: 1, missing: 0, full: false },
+  );
+  assert.equal(walk(cfg.archiveRoot).filter((f) => f.endsWith("/audio.mp3")).length, 1, "the later day's recording was never downloaded");
 });
