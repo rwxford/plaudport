@@ -69,8 +69,13 @@ test("window: overlap from the newest known recording, --since/--until, --all", 
 
 test("discovery kind (issue #13): only a plain pull inside its own overlap window is 'ordinary'", () => {
   const base = "2026-11-01T10:00:00.000Z"; // ordinary window from 2026-10-17
-  assert.equal(discoveryKind({}, base, 14, T)("2026-10-17T00:00:00.000Z"), "ordinary");
-  assert.equal(discoveryKind({}, base, 14, T)("2026-10-16T23:59:59.000Z"), "resumed");
+  // The boundary is a LOCAL day (the pinned MCP's reading of the window), so the
+  // fixtures are local midnight and the second before it — true in any TZ
+  // (Codex review of a21f8b4: UTC midnight is still Oct 16 in New York).
+  const localMidnight = new Date(2026, 9, 17, 0, 0, 0).toISOString();
+  const justBefore = new Date(2026, 9, 16, 23, 59, 59).toISOString();
+  assert.equal(discoveryKind({}, base, 14, T)(localMidnight), "ordinary");
+  assert.equal(discoveryKind({}, base, 14, T)(justBefore), "resumed");
   assert.equal(discoveryKind({}, null, 14, T)("2026-11-04T09:00:00.000Z"), "initial");
   assert.equal(discoveryKind({ since: "2026-11-01" }, base, 14, T)("2026-11-04T09:00:00.000Z"), "range");
   assert.equal(discoveryKind({ until: "2026-11-04" }, base, 14, T)("2026-11-04T09:00:00.000Z"), "range");
