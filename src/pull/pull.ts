@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PipelineConfig } from "../config.js";
 import { AUDIO, absDir, ledgerPath, META, recordingRelDir, reportsDir } from "../archive/layout.js";
 import { ensureDirDurable } from "../archive/fsx.js";
 import { ArchiveClaimedError, ArchiveLock } from "../archive/lock.js";
-import { assertStateFor, StateDirError } from "../archive/statePaths.js";
+import { assertStateFor, isSplit, isWithin, maybeSynced, StateDirError, TEST_HOOKS } from "../archive/statePaths.js";
 import { ARTIFACT_FILE, ARTIFACTS, parseManifest, type Artifact, type Manifest } from "../archive/manifest.js";
 import {
   allocateRev,
@@ -989,9 +990,27 @@ async function fetchAudio(
 function writeReport(root: string, stateDir: string, report: PullReport): string | null {
   try {
     const dir = reportsDir(root, stateDir);
+    TEST_HOOKS.beforeWriteReport?.();
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // The real destination, checked after mkdir (a symlinked reports/ —
+    // live, dangling, or planted mid-run — must not carry the report into
+    // the archive or a synced folder): Codex review of b0c6605, F1.
+    const home = TEST_HOOKS.home ?? homedir();
+    if (
+      lstatSync(dir).isSymbolicLink() ||
+      !isWithin(stateDir, dir) ||
+      (isSplit(root, stateDir) && isWithin(root, dir)) ||
+      maybeSynced(dir, home)
+    ) {
+      return null;
+    }
     const p = join(dir, `${report.run.id}.json`);
-    writeFileSync(p, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+    const fd = openSync(p, "wx", 0o600); // never follows a symlink at the file itself
+    try {
+      writeSync(fd, JSON.stringify(report, null, 2) + "\n");
+    } finally {
+      closeSync(fd);
+    }
     return p;
   } catch {
     return null;

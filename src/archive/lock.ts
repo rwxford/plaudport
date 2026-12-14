@@ -1,11 +1,11 @@
 import Database from "better-sqlite3";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, linkSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { ensureDirDurable, fsyncDir, writeFileAtomic } from "./fsx.js";
 import { archiveStateDir, defaultStateDir, lockDbPath, lockInfoPath } from "./layout.js";
-import { assertStatePaths, checkBinding, isSplit, maybeSynced, resolveReal, StateDirError, TEST_HOOKS } from "./statePaths.js";
+import { assertStatePaths, checkBinding, isSplit, maybeSynced, resolveReal, stateEntryErrors, StateDirError, TEST_HOOKS } from "./statePaths.js";
 
 export { isSplit };
 
@@ -119,6 +119,12 @@ export class ArchiveLock {
         "this archive is in a folder that may be synced (iCloud Drive, Documents or Desktop); set PLAUDPORT_STATE_DIR to an unsynced local folder so the ledger, lock and reports stay out of it",
       );
     }
+    // Legacy layout: the files inside <archive>/.plaudport must be real files
+    // too (no symlink escaping into a synced folder) — Codex review of b0c6605.
+    if (!split) {
+      const errs = stateEntryErrors(root, stateDir, TEST_HOOKS.home ?? homedir());
+      if (errs.length) throw new StateDirError(errs.join("; "));
+    }
     // A claimed archive is written only by its claimant: refuse before creating
     // a lock file anywhere (F1 — a legacy-mode command must not slip past it).
     if (!takeClaim) refuseUnlessMine(readClaimState(root), split, stateDir);
@@ -144,7 +150,7 @@ export class ArchiveLock {
     }
     const info: LockInfo = { pid: process.pid, host: hostname(), startedAt: now.toISOString() };
     try {
-      writeFileSync(lockInfoPath(root, stateDir), JSON.stringify(info) + "\n", { mode: 0o600 });
+      writeNoFollow(lockInfoPath(root, stateDir), JSON.stringify(info) + "\n");
     } catch {
       /* informational only */
     }
@@ -241,8 +247,21 @@ export function probeArchiveLock(root: string): boolean {
   return probeFile(hostLockPath(root));
 }
 
-/** Is an existing lock file held by someone? Never creates it. */
+/** Write a small file without following a symlink at its path (replaces a regular file). */
+export function writeNoFollow(path: string, data: string): void {
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new StateDirError(`${path} is a symlink; refusing to write through it`);
+  rmSync(path, { force: true });
+  const fd = openSync(path, "wx", 0o600); // O_CREAT|O_EXCL: never follows a symlink planted meanwhile
+  try {
+    writeSync(fd, data);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Is an existing lock file held by someone? Never creates it, never opens through a symlink. */
 function probeFile(path: string): boolean {
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) return false;
   if (!existsSync(path)) return false;
   const db = new Database(path, { timeout: 0, fileMustExist: true });
   try {

@@ -130,7 +130,7 @@ export function parsePipelineSettings(
     const s = expandHome(rawState, home);
     if (!isAbsolute(s)) return { ok: false, errors: ["PLAUDPORT_STATE_DIR: must be an absolute path (or start with ~/)"] };
     // Judged on resolved paths and by path component (symlinks, `..name`).
-    const errs = statePathErrors(archiveRoot, s, home);
+    const errs = statePathErrors(archiveRoot, s, home, { entries: false }); // entries: checked by every command and reported by doctor
     if (errs.length) return { ok: false, errors: errs };
     stateDir = resolve(s);
   }

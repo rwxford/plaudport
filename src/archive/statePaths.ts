@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ensureDirDurable, fsyncDir, writeFileAtomic } from "./fsx.js";
@@ -30,24 +30,35 @@ export const TEST_HOOKS: {
   beforeFirstClaim?: () => void;
   beforeMachineIdPublish?: () => void;
   beforeEmptyIdRecovery?: () => void;
+  beforeWriteReport?: () => void;
   /** Home dir for the maybe-synced checks. */
   home?: string;
 } = {};
 
-/** The real path of `p`: its longest existing ancestor resolved through symlinks, plus the rest. */
-export function resolveReal(p: string): string {
+/**
+ * The real path of `p`: its longest existing ancestor resolved through
+ * symlinks, plus the rest. A DANGLING symlink along the way is followed to
+ * where it points (existsSync is false for one, and a later create would
+ * follow it there) — Codex review of b0c6605, F1.
+ */
+export function resolveReal(p: string, depth = 0): string {
   let cur = resolve(p);
   const rest: string[] = [];
   for (;;) {
     if (existsSync(cur)) {
       try {
-        return join(realpathSync.native(cur), ...rest.reverse());
+        return join(realpathSync.native(cur), ...[...rest].reverse());
       } catch {
-        return join(cur, ...rest.reverse());
+        return join(cur, ...[...rest].reverse());
       }
     }
+    const st = lstatSync(cur, { throwIfNoEntry: false });
+    if (st?.isSymbolicLink() && depth < 40) {
+      const target = resolve(dirname(cur), readlinkSync(cur));
+      return resolveReal(join(target, ...[...rest].reverse()), depth + 1);
+    }
     const up = dirname(cur);
-    if (up === cur) return join(cur, ...rest.reverse());
+    if (up === cur) return join(cur, ...[...rest].reverse());
     rest.push(cur.slice(up.length).replace(/^[\\/]+/, ""));
     cur = up;
   }
@@ -71,7 +82,45 @@ export function maybeSynced(path: string, home: string = homedir()): boolean {
 }
 
 /** Problems with a split-layout state dir; empty when it is usable. */
-export function statePathErrors(archiveRoot: string, stateDir: string, home: string = homedir()): string[] {
+/**
+ * Every file and folder PlaudPort itself creates in a state dir. Each must be
+ * a real (non-symlink) entry that resolves inside the state dir, outside the
+ * archive (split layout) and outside any maybe-synced folder — the state
+ * dir's own path being safe is not enough (Codex review of b0c6605, F1).
+ */
+export const MANAGED_STATE_ENTRIES = [
+  ...["ledger.sqlite", "lock.sqlite"].flatMap((f) => [f, `${f}-wal`, `${f}-shm`, `${f}-journal`]),
+  "lock",
+  "archive.json",
+  "reports",
+  "gate",
+  "gate/g3b.json",
+] as const;
+
+/** Problems with the entries inside a state dir (either layout); empty when safe. */
+export function stateEntryErrors(archiveRoot: string, stateDir: string, home: string = homedir()): string[] {
+  const errs: string[] = [];
+  const split = isSplit(archiveRoot, stateDir);
+  for (const rel of MANAGED_STATE_ENTRIES) {
+    const p = join(stateDir, ...rel.split("/"));
+    if (lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      errs.push(`state entry ${rel} is a symlink; PlaudPort's ledger, lock, reports and gate files must be real files in the state dir`);
+      continue;
+    }
+    if (!isWithin(stateDir, p) || (split && isWithin(archiveRoot, p)) || maybeSynced(p, home)) {
+      errs.push(`state entry ${rel} resolves outside the local state dir (or into the archive or a synced folder)`);
+    }
+  }
+  return errs;
+}
+
+export function statePathErrors(
+  archiveRoot: string,
+  stateDir: string,
+  home: string = homedir(),
+  /** Also check the entries inside the state dir (off only for config parsing, so `doctor` can still run and report them). */
+  opts: { entries?: boolean } = {},
+): string[] {
   const errs: string[] = [];
   if (isWithin(archiveRoot, stateDir)) {
     errs.push("PLAUDPORT_STATE_DIR: must be outside PLAUDPORT_ARCHIVE_ROOT once symlinks are resolved (leave it unset to keep state inside the archive)");
@@ -84,6 +133,7 @@ export function statePathErrors(archiveRoot: string, stateDir: string, home: str
         "use an unsynced local path such as ~/Library/Application Support/PlaudPort/state",
     );
   }
+  if (opts.entries !== false && !errs.length) errs.push(...stateEntryErrors(archiveRoot, stateDir, home));
   return errs;
 }
 
@@ -170,6 +220,8 @@ export function assertStateFor(root: string, stateDir: string = defaultStateDir(
         "this archive is in a folder that may be synced (iCloud Drive, Documents or Desktop); set PLAUDPORT_STATE_DIR to an unsynced local folder — PlaudPort will not open a ledger or lock inside a synced archive",
       );
     }
+    const errs = stateEntryErrors(root, stateDir, home);
+    if (errs.length) throw new StateDirError(errs.join("; "));
     return;
   }
   assertStatePaths(root, stateDir, home);

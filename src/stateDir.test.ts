@@ -7,7 +7,7 @@ import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { absDir, archiveStateDir, AUDIO, ledgerPath } from "./archive/layout.js";
-import { ArchiveClaimedError, ArchiveLock, claimArchive, ensureMachineId, inspectClaim, machineIdPath, readClaim, TEST_HOOKS, writerId } from "./archive/lock.js";
+import { ArchiveClaimedError, ArchiveLock, claimArchive, ensureMachineId, inspectClaim, machineIdPath, probeLock, readClaim, TEST_HOOKS, writerId } from "./archive/lock.js";
 import { StateDirError } from "./archive/statePaths.js";
 import { defaultDoctorEnv, runDoctor } from "./doctor.js";
 import { parsePullArgs } from "./pullCli.js";
@@ -743,4 +743,132 @@ test("[codex 8c0d5eb F2] two processes recovering a stale EMPTY machine-id never
   assert.equal(readFileSync(p, "utf8").trim(), idA, "the published id is the one both returned");
   assert.equal(await a.exited, 0);
   assert.equal(await b.exited, 0);
+});
+
+// --- Codex review of b0c6605: symlinks INSIDE a valid state dir ------------------
+
+test("[codex b0c6605 F1] (a) a symlinked ledger.sqlite (live or dangling) into a synced folder: every command refuses, no sidecar is created, doctor fails", async () => {
+  const Database = (await import("better-sqlite3")).default;
+  for (const kind of ["live", "dangling"] as const) {
+    const home = mkdtempSync(join(tmpdir(), "pp-home-"));
+    const root = join(home, "Archive");
+    const stateDir = join(home, "state");
+    mkdirSync(stateDir, { recursive: true });
+    const docs = join(home, "Documents", "old-ledger");
+    mkdirSync(docs, { recursive: true });
+    if (kind === "live") {
+      const db = new Database(join(docs, "ledger.sqlite"));
+      db.pragma("journal_mode = WAL");
+      db.exec("CREATE TABLE recordings (id TEXT)");
+      db.close();
+      for (const f of ["-wal", "-shm"]) rmSync(join(docs, `ledger.sqlite${f}`), { force: true });
+    }
+    symlinkSync(join(docs, "ledger.sqlite"), join(stateDir, "ledger.sqlite"));
+    const before = readdirSync(docs).sort();
+    const cfg = cfgFor(root, stateDir, home);
+    let opened = 0;
+    const fake = new FakePlaud({ recordings: [fakeRecording(1, "2026-11-02T09:00:00")] });
+    const deps = { cfg, openSource: () => (opened++, fake.open()), isAllowedHost: allow, now: () => T, log: () => {} };
+    TEST_HOOKS.home = home;
+    try {
+      await assert.rejects(() => buildReport(root, { retryReportAfter: 3, overlapDays: 14, textTimeoutDays: 7, stateDir }), StateDirError, kind);
+      for (const o of [{ since: "2026-11-01" }, { dryRun: true }, { reconcile: true, compareOnly: true }] as PullOptions[]) {
+        const r = await runPull(o, deps);
+        assert.equal(r.exitCode, EXIT.error, `${kind} ${JSON.stringify(o)}`);
+        assert.match(r.report.note ?? "", /symlink/);
+      }
+      assert.equal(opened, 0, "Plaud never contacted");
+      assert.throws(() => ArchiveLock.tryAcquire(root, T, stateDir), StateDirError);
+      const d = runDoctor({ ...defaultDoctorEnv(cfg, () => true), home });
+      assert.equal(d.checks.find((c) => c.name === "Local state")?.status, "fail", kind);
+    } finally {
+      TEST_HOOKS.home = undefined;
+    }
+    assert.deepEqual(readdirSync(docs).sort(), before, `${kind}: no ledger, -wal or -shm created in the synced folder`);
+    assert.equal(existsSync(root) ? walk(root).filter((f) => STATE_FILE.test(f)).length : 0, 0);
+  }
+});
+
+test("[codex b0c6605 F1] (b) a symlinked reports/ (into the archive, or into Documents) is refused, and a reports/ swapped in mid-run receives nothing", async () => {
+  for (const into of ["archive", "documents"] as const) {
+    const home = mkdtempSync(join(tmpdir(), "pp-home-"));
+    const root = join(home, "Archive");
+    const stateDir = join(home, "state");
+    mkdirSync(stateDir, { recursive: true });
+    const target = into === "archive" ? join(root, "trap") : join(home, "Documents", "trap");
+    mkdirSync(target, { recursive: true });
+    symlinkSync(target, join(stateDir, "reports"));
+    const cfg = cfgFor(root, stateDir, home);
+    const fake = new FakePlaud({ recordings: [fakeRecording(1, "2026-11-02T09:00:00")] });
+    TEST_HOOKS.home = home;
+    try {
+      const r = await runPull({ since: "2026-11-01" }, { cfg, openSource: () => fake.open(), isAllowedHost: allow, now: () => T, log: () => {} });
+      assert.equal(r.exitCode, EXIT.error, into);
+      assert.match(r.report.note ?? "", /reports is a symlink/);
+      const d = runDoctor({ ...defaultDoctorEnv(cfg, () => true), home });
+      assert.equal(d.checks.find((c) => c.name === "Local state")?.status, "fail");
+    } finally {
+      TEST_HOOKS.home = undefined;
+    }
+    assert.deepEqual(readdirSync(target), [], `${into}: nothing written through the symlink`);
+  }
+
+  // Mid-run: reports/ is fine at the start, then replaced by a symlink just before the report is written.
+  const s = setup();
+  const trap = join(s.root, "trap");
+  mkdirSync(trap, { recursive: true });
+  TEST_HOOKS.beforeWriteReport = () => {
+    TEST_HOOKS.beforeWriteReport = undefined;
+    rmSync(join(s.stateDir, "reports"), { recursive: true, force: true });
+    symlinkSync(trap, join(s.stateDir, "reports"));
+  };
+  try {
+    const r = await s.pull({ since: "2026-11-01" }, T);
+    assert.equal(r.exitCode, EXIT.ok, "the pull itself completes");
+  } finally {
+    TEST_HOOKS.beforeWriteReport = undefined;
+  }
+  assert.deepEqual(readdirSync(trap), [], "the run report was not written through the swapped-in symlink");
+});
+
+test("[codex b0c6605 F1] (c) a symlinked lock.sqlite, lock or archive.json into the archive: lock and doctor refuse without opening or creating anything there", async () => {
+  for (const entry of ["lock.sqlite", "lock", "archive.json"]) {
+    const home = mkdtempSync(join(tmpdir(), "pp-home-"));
+    const root = join(home, "Archive");
+    const stateDir = join(home, "state");
+    const inArchive = join(root, ".plaudport", "trap");
+    mkdirSync(inArchive, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    symlinkSync(join(inArchive, entry), join(stateDir, entry)); // dangling: the target does not exist yet
+    const cfg = cfgFor(root, stateDir, home);
+    TEST_HOOKS.home = home;
+    try {
+      assert.throws(() => ArchiveLock.tryAcquire(root, T, stateDir), StateDirError, entry);
+      assert.equal(probeLock(root, stateDir).held, false);
+      const d = runDoctor({ ...defaultDoctorEnv(cfg, () => true), home });
+      assert.equal(d.checks.find((c) => c.name === "Local state")?.status, "fail", entry);
+    } finally {
+      TEST_HOOKS.home = undefined;
+    }
+    assert.deepEqual(readdirSync(inArchive), [], `${entry}: nothing created through the symlink`);
+  }
+});
+
+test("[codex b0c6605 F1] legacy layout: a symlinked entry in <archive>/.plaudport escaping into a synced folder is refused", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pp-home-"));
+  const root = join(home, "Local Archive");
+  const docs = join(home, "Documents", "x");
+  mkdirSync(docs, { recursive: true });
+  mkdirSync(join(root, ".plaudport"), { recursive: true });
+  symlinkSync(join(docs, "ledger.sqlite"), join(root, ".plaudport", "ledger.sqlite"));
+  TEST_HOOKS.home = home;
+  try {
+    assert.throws(() => ArchiveLock.tryAcquire(root, T), StateDirError);
+    await assert.rejects(() => buildReport(root, { retryReportAfter: 3, overlapDays: 14, textTimeoutDays: 7 }), StateDirError);
+    const d = runDoctor({ ...defaultDoctorEnv(cfgFor(root), () => true), home });
+    assert.equal(d.checks.find((c) => c.name === "Local state")?.status, "fail");
+  } finally {
+    TEST_HOOKS.home = undefined;
+  }
+  assert.deepEqual(readdirSync(docs), []);
 });

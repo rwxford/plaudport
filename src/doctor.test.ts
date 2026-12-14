@@ -33,6 +33,7 @@ function env(over: Partial<DoctorEnv> = {}, cfgOver: Partial<PipelineConfig> = {
     probeArchiveLock: () => false,
     writerId: () => "me",
     statePathErrors: (root, stateDir, home) => statePathErrors(root, stateDir, home),
+    stateEntryErrors: () => [],
     binding: () => "none",
     ...over,
   };

@@ -46,6 +46,14 @@ Drive as "may be synced". A state dir in any of them is refused, by `doctor`
 and by every command. The check uses **resolved** paths: a state dir that looks
 local but is a symlink into Documents or into the archive is refused too, and
 so is a directory inside the archive with an unusual name such as `..state`.
+The files PlaudPort keeps **inside** the state dir are checked too:
+`ledger.sqlite`, `lock.sqlite` (each with `-wal`, `-shm` and `-journal`),
+`lock`, `archive.json`, `reports/`, `gate/` and `gate/g3b.json`. None may be
+a symlink, live or dangling, and each must resolve inside the state dir,
+outside the archive and outside a synced folder. Every command checks them
+before it opens or writes anything, `doctor` reports a failure, and run
+reports and the lock file are created with `O_EXCL`, so a link planted
+mid-run receives nothing.
 
 **One state dir per archive.** The first writer records which archive the state
 dir serves (`archive.json` in the state dir). Every command then refuses a

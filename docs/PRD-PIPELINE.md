@@ -375,7 +375,11 @@ Phase 2, still blocked on a credential).
     an archive that may be synced or is claimed by a split-layout writer,
     before opening any SQLite file (a read-only WAL open recreates `-wal`
     and `-shm`); `doctor` fails that setup without opening the in-archive
-    lock. A pull never reads archived
+    lock. The entries inside a state dir (ledger and lock databases with
+    their sidecars, `lock`, `archive.json`, `reports/`, `gate/`) must not be
+    symlinks, live or dangling, and must resolve inside the state dir,
+    outside the archive and outside any synced folder; every command checks
+    them before opening or writing, and `doctor` fails them. A pull never reads archived
     audio, so audio iCloud has offloaded is neither re-downloaded nor
     reported missing; `report --verify-audio` reads it and so downloads it.
   - FR14b. **Atomic recording revisions, not just atomic files.** Per-file
