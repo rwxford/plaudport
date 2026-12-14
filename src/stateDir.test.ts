@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { absDir, archiveStateDir, AUDIO, ledgerPath } from "./archive/layout.js";
 import { ArchiveClaimedError, ArchiveLock, claimArchive, ensureMachineId, inspectClaim, machineIdPath, probeLock, readClaim, TEST_HOOKS, writerId } from "./archive/lock.js";
 import { checkBinding, StateDirError } from "./archive/statePaths.js";
+import { fsyncFile, writeExclusive } from "./archive/fsx.js";
 import { commitManifest, initializeRecording as initRec, readRecording } from "./archive/revision.js";
 import { defaultDoctorEnv, runDoctor } from "./doctor.js";
 import { parsePullArgs } from "./pullCli.js";
@@ -1068,4 +1069,105 @@ test("[codex d1b6731 F1] (c) short writes that make progress (7 bytes per call) 
   assert.equal(readFileSync(manifestPath, "utf8"), JSON.stringify(next, null, 2) + "\n", "full payload, byte for byte");
   const rr = readRecording(dir);
   assert.equal(rr.status === "ok" && rr.manifest.lastSeenAt, next.lastSeenAt);
+});
+
+// --- Codex review of d785b2b: close failures ---------------------------------------
+
+/** Replace fs.writeSync / fs.closeSync / fs.fsyncSync for the duration of `fn` (ESM-visible); always restored. */
+function withFs<T>(
+  patch: { writeSync?: typeof fs.writeSync; closeSync?: typeof fs.closeSync; fsyncSync?: typeof fs.fsyncSync },
+  fn: () => T,
+): T {
+  const saved = { writeSync: fs.writeSync, closeSync: fs.closeSync, fsyncSync: fs.fsyncSync };
+  Object.assign(fs, Object.fromEntries(Object.entries(patch).filter(([, v]) => v)));
+  syncBuiltinESMExports();
+  try {
+    return fn();
+  } finally {
+    Object.assign(fs, saved);
+    syncBuiltinESMExports();
+  }
+}
+
+const errno = (code: string) => Object.assign(new Error(`${code}: simulated`), { code });
+
+/** writeSync: first call writes ≤ 3 bytes, then ENOSPC. */
+function shortWriteThenEnospc(): typeof fs.writeSync {
+  const real = fs.writeSync;
+  let calls = 0;
+  return ((fd: number, a: Buffer, off?: number, len?: number) => {
+    if (calls++ === 0) return real(fd, a, off ?? 0, Math.min(len ?? a.length - (off ?? 0), 3));
+    throw errno("ENOSPC");
+  }) as typeof fs.writeSync;
+}
+
+/** closeSync: really closes (close(2) releases the fd even when it reports an error), then throws EIO; counts calls per fd. */
+function closeThenEio(calls: Map<number, number>): typeof fs.closeSync {
+  const real = fs.closeSync;
+  return ((fd: number) => {
+    calls.set(fd, (calls.get(fd) ?? 0) + 1);
+    real(fd);
+    throw errno("EIO");
+  }) as typeof fs.closeSync;
+}
+
+test("[codex d785b2b F1] (a) short write, ENOSPC, then EIO on close: ENOSPC surfaces and the partial file is removed (direct destination and manifest)", () => {
+  // Direct destination (as run reports and gate/g3b.json use it)
+  const dir = mkdtempSync(join(tmpdir(), "pp-close-"));
+  const target = join(dir, "g3b.json");
+  const closes = new Map<number, number>();
+  assert.throws(
+    () => withFs({ writeSync: shortWriteThenEnospc(), closeSync: closeThenEio(closes) }, () => writeExclusive(target, '{"kept":"url"}\n', 0o600)),
+    (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOSPC",
+    "the write error, not the close error",
+  );
+  assert.equal(existsSync(target), false, "no 3-byte file left behind");
+  assert.deepEqual([...closes.values()], [1], "closed exactly once");
+
+  // Through commitManifest
+  const { dir: rec, m, manifestPath } = recordingFixture();
+  const before = readFileSync(manifestPath);
+  assert.throws(
+    () =>
+      withFs({ writeSync: shortWriteThenEnospc(), closeSync: closeThenEio(new Map()) }, () =>
+        commitManifest(rec, { ...m, lastSeenAt: new Date(T.getTime() + H).toISOString() }),
+      ),
+    (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOSPC",
+  );
+  assert.deepEqual(readFileSync(manifestPath), before, "manifest.json unchanged, byte for byte");
+  assert.equal(readRecording(rec).status, "ok");
+  assert.deepEqual(readdirSync(rec).filter((n) => n.endsWith(".tmp")), [], "no partial temp file");
+});
+
+test("[codex d785b2b F1] (b) the write succeeds but close reports EIO: EIO surfaces, the file is removed, close is called once", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pp-close-"));
+  const target = join(dir, "report.json");
+  const closes = new Map<number, number>();
+  assert.throws(
+    () => withFs({ closeSync: closeThenEio(closes) }, () => writeExclusive(target, '{"run":"report"}\n', 0o600)),
+    (e: unknown) => (e as NodeJS.ErrnoException).code === "EIO",
+  );
+  assert.equal(existsSync(target), false, "an unflushed file is not left behind");
+  assert.deepEqual([...closes.values()], [1], "never double-closed");
+});
+
+test("[codex d785b2b F1] (c) fsyncFile: an fsync error is not masked by a close error, and the fd is closed once", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pp-close-"));
+  const p = join(dir, "f");
+  writeFileSync(p, "x");
+  const closes = new Map<number, number>();
+  assert.throws(
+    () =>
+      withFs(
+        {
+          fsyncSync: (() => {
+            throw errno("ENOSPC");
+          }) as typeof fs.fsyncSync,
+          closeSync: closeThenEio(closes),
+        },
+        () => fsyncFile(p),
+      ),
+    (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOSPC",
+  );
+  assert.deepEqual([...closes.values()], [1]);
 });

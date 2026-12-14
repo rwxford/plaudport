@@ -41,11 +41,19 @@ export function fsyncFile(path: string): void {
   emit({ op: "fsyncFile", path });
   // O_NOFOLLOW: a symlink swapped in after the write is never opened (Codex review of 5beab9e).
   const fd = openSync(path, constants.O_RDWR | constants.O_NOFOLLOW);
+  // Close exactly once; a close error never masks an fsync error (Codex review of d785b2b).
+  let err: unknown = null;
   try {
     fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+  } catch (e) {
+    err = e;
   }
+  try {
+    closeSync(fd);
+  } catch (e) {
+    if (err === null) err = e;
+  }
+  if (err !== null) throw err;
 }
 
 /**
@@ -56,14 +64,19 @@ export function fsyncFile(path: string): void {
 export function fsyncDir(path: string): void {
   emit({ op: "fsyncDir", path });
   const fd = openSync(path, "r");
+  let err: unknown = null;
   try {
     fsyncSync(fd);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    if (code !== "EINVAL" && code !== "EISDIR" && code !== "EPERM" && code !== "EBADF") throw e;
-  } finally {
-    closeSync(fd);
+    if (code !== "EINVAL" && code !== "EISDIR" && code !== "EPERM" && code !== "EBADF") err = e;
   }
+  try {
+    closeSync(fd); // exactly once; never masks an fsync error
+  } catch (e) {
+    if (err === null) err = e;
+  }
+  if (err !== null) throw err;
 }
 
 export function renameDurable(from: string, to: string): void {
@@ -110,20 +123,30 @@ export function writeAll(fd: number, data: string | Buffer): void {
  */
 export function writeExclusive(path: string, data: string | Buffer, mode: number, opts: { fsync?: boolean } = {}): void {
   const fd = openSync(path, "wx", mode);
-  let ok = false;
+  // close(2) releases the fd even when it reports an error, so it is called
+  // exactly once. On any failure — write, fsync, or the close itself — the
+  // partial file is removed and the FIRST error is rethrown; a close error
+  // never masks a write error (Codex review of d785b2b, F1).
+  let closed = false;
   try {
     writeAll(fd, data);
     if (opts.fsync) fsyncSync(fd);
-    ok = true;
-  } finally {
+    closed = true;
     closeSync(fd);
-    if (!ok) {
+  } catch (err) {
+    if (!closed) {
       try {
-        unlinkSync(path);
+        closeSync(fd);
       } catch {
-        /* already gone */
+        /* keep the original error */
       }
     }
+    try {
+      unlinkSync(path);
+    } catch {
+      /* best effort: already gone */
+    }
+    throw err;
   }
 }
 
