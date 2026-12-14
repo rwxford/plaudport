@@ -71,13 +71,14 @@ test("report counts states, escalations and error classes — and carries no ids
   assert.equal(open.escalated.ids?.length, 2);
 });
 
-test("--lag: max/p95 lag and the implied window (2 × max created − start)", async () => {
-  const { root } = archive();
-  const r = (await buildReport(root, { ...base, lag: true }))!;
+test("--lag: created_at − start_at is a diagnostic only; samples with unknown provenance recommend nothing (issue #13)", async () => {
+  const { root } = archive(); // initialized without a discovery kind = legacy, unknown
+  const r = (await buildReport(root, { ...base, lag: true, minLagSamples: 1 }))!;
   assert.equal(r.lag!.createdMinusStartHours.max, 192);
   assert.equal(r.lag!.createdMinusStartHours.n, 3);
-  assert.equal(r.lag!.impliedOverlapDays, 16);
-  assert.equal(r.lag!.firstSeenMinusStartHours.max, 219); // 2026-10-27T09 → 2026-11-05T12
+  assert.equal(r.lag!.impliedOverlapDays, null, "the old readout recommended 16 days from created_at here");
+  assert.equal(r.lag!.eligibleSamples, 0);
+  assert.deepEqual(r.lag!.excluded, { unknown: 3 });
 });
 
 test("--verify-audio re-hashes a sample and reports mismatches", async () => {

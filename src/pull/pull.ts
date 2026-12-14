@@ -5,7 +5,7 @@ import type { PipelineConfig } from "../config.js";
 import { AUDIO, absDir, ledgerPath, META, recordingRelDir, reportsDir } from "../archive/layout.js";
 import { ensureDirDurable } from "../archive/fsx.js";
 import { ArchiveLock } from "../archive/lock.js";
-import { ARTIFACT_FILE, ARTIFACTS, parseManifest, type Artifact, type Manifest } from "../archive/manifest.js";
+import { ARTIFACT_FILE, ARTIFACTS, parseManifest, type Artifact, type FirstSeenBy, type Manifest } from "../archive/manifest.js";
 import {
   allocateRev,
   buildMeta,
@@ -174,6 +174,34 @@ export function plannedWindow(
     if (prior.pending.to > w.to) w.to = prior.pending.to;
   }
   return w;
+}
+
+/**
+ * Which kind of run discovers a recording that starts at `startAt` (issue #13;
+ * PRD §13). Decided from the run's options and the same base the window was
+ * computed from, so it never depends on what Plaud returns:
+ *
+ * - explicit options → `reconcile` / `all` / `range` (a backfill: first-seen
+ *   lag measures when the owner ran it, not when Plaud had the recording);
+ * - a plain pull with no earlier coverage → `initial` (also a backfill);
+ * - a plain pull, but before its own overlap window — only listed because an
+ *   unfinished earlier listing is being resumed → `resumed`;
+ * - otherwise `ordinary`: the only kind whose first-seen lag bounds sync lag.
+ */
+export function discoveryKind(
+  opts: Pick<PullOptions, "since" | "until" | "all" | "reconcile">,
+  base: string | null,
+  overlapDays: number,
+  now: Date,
+): (startAt: string) => FirstSeenBy {
+  if (opts.reconcile) return () => "reconcile";
+  if (opts.all) return () => "all";
+  if (opts.since || opts.until) return () => "range";
+  if (!base) return () => "initial";
+  const ordinaryFrom = computeWindow({}, base, overlapDays, now).from;
+  // The pinned MCP reads the window's dates as LOCAL days (PRD §4), so compare
+  // the recording's local day, not its UTC date (Codex review of 93c9f53).
+  return (startAt) => (localYmd(startAt) < ordinaryFrom ? "resumed" : "ordinary");
 }
 
 function blank(runId: string, kind: "pull" | "reconcile", startedAt: string, dryRun: boolean): PullReport {
@@ -590,8 +618,10 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     // (an interrupted listing saves its newest items first). An unfinished
     // earlier listing is resumed by widening an ordinary window to include it.
     const prior = readDiscoveryState(root);
-    const window = plannedWindow(opts, prior, ledger.maxStartAt(), cfg.overlapDays, t0);
+    const ledgerMax = ledger.maxStartAt();
+    const window = plannedWindow(opts, prior, ledgerMax, cfg.overlapDays, t0);
     report.run.window = window;
+    const kindOf = discoveryKind(opts, prior ? prior.coveredMaxStartAt : ledgerMax, cfg.overlapDays, t0);
     const knownAtStart = ledger.allIds();
     let state: DiscoveryState = prior ?? { schema: 1, coveredMaxStartAt: null, pending: null };
     state = withPending(state, window);
@@ -610,7 +640,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
           defectIds.push(it.id);
           ledger.addDefect(runId, it.id, it.startAt, it.createdAt, t0.toISOString());
         }
-        const outcome = discover(root, ledger, it, now(), quarantined);
+        const outcome = discover(root, ledger, it, now(), kindOf(it.startAt), quarantined);
         if (outcome === "corrupt" || outcome === "orphaned") report.corrupt++;
         else if (outcome === "initialized") {
           report.newIds++;
@@ -651,7 +681,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
             m.dir,
             prevMeta?.listing ?? null,
             res.detail.rawDetail,
-            { firstSeenAt: m.firstSeenAt, lastSeenAt: m.lastSeenAt, audio: m.states.audio, textPendingSince: m.states.textPendingSince, artifacts: m.states.artifacts },
+            { firstSeenAt: m.firstSeenAt, firstSeenBy: m.firstSeenBy, lastSeenAt: m.lastSeenAt, audio: m.states.audio, textPendingSince: m.states.textPendingSince, artifacts: m.states.artifacts },
             at,
           );
           files[META] = JSON.stringify(meta, null, 2) + "\n";
@@ -734,7 +764,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
             m.dir,
             prevMeta?.listing ?? null,
             detailCache.get(row.id)?.rawDetail ?? prevMeta?.detail ?? null,
-            { firstSeenAt: m.firstSeenAt, lastSeenAt: m.lastSeenAt, audio: m.states.audio, textPendingSince: m.states.textPendingSince, artifacts: arts },
+            { firstSeenAt: m.firstSeenAt, firstSeenBy: m.firstSeenBy, lastSeenAt: m.lastSeenAt, audio: m.states.audio, textPendingSince: m.states.textPendingSince, artifacts: arts },
             at,
           );
           files[META] = JSON.stringify(meta, null, 2) + "\n";
@@ -845,6 +875,7 @@ function discover(
   ledger: Ledger,
   it: RecordingSummary,
   at: Date,
+  firstSeenBy: FirstSeenBy,
   quarantined: ReadonlySet<string> = new Set(),
 ): "initialized" | "adopted" | "corrupt" | "orphaned" {
   const row = ledger.get(it.id);
@@ -878,7 +909,7 @@ function discover(
   return init();
 
   function init(): "initialized" {
-    const m = initializeRecording(root, { facts, rel, listing: it.raw, now: at, audio: initialAudio(), artifacts: initialArtifacts() });
+    const m = initializeRecording(root, { facts, rel, listing: it.raw, now: at, audio: initialAudio(), artifacts: initialArtifacts(), firstSeenBy });
     ledger.upsertFromManifest(m, sha256(readFileSync(join(dir, "manifest.json"))));
     return "initialized";
   }

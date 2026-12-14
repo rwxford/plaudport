@@ -404,7 +404,7 @@ async function pullStep() {
   const recs = [
     { id: "of_demo000001", name: "Demo A", start_at: day(2), created_at: day(2), duration: 60000, artifacts: full },
     { id: "of_demo000002", name: "Demo B", start_at: day(1), created_at: day(1), duration: 60000, audioFailures: 1, artifacts: { ...full, note: { after: 1, items: [{ data_content: "late note" }] } } },
-    { id: "of_demo000003", name: "Demo late", start_at: day(6), created_at: day(0), duration: 60000, visibleFromRun: 2, artifacts: full },
+    { id: "of_demo000003", name: "Demo late", start_at: day(6), created_at: day(6), duration: 60000, visibleFromRun: 2, artifacts: full },
   ];
   writeFileSync(join(fakeDir, "fixture.json"), JSON.stringify({ recordings: recs }));
   const env = {
@@ -447,6 +447,10 @@ async function pullStep() {
   check(second.code === 0, "second (ordinary) pull ran", second.code === 0 ? undefined : second.out.slice(-400));
   check(row("of_demo000002")?.audio_state === "audio_ok", "the failed download was retried by id and succeeded");
   check(row("of_demo000003")?.audio_state === "audio_ok", "the late-synced recording was found by the overlap window");
+  // Issue #13: Plaud 4.0 can report created_at = start_at for a late sync (as
+  // here), so only who FIRST discovered it says whether its lag is evidence.
+  const by = (id) => q("SELECT first_seen_by b FROM sync_lag_samples WHERE id=?", id)[0]?.b;
+  check(by("of_demo000003") === "ordinary" && by("of_demo000001") === "range", "discovery provenance recorded: ordinary pull vs --since backfill");
   const notes = q("SELECT state FROM recording_artifacts WHERE recording_id='of_demo000002' AND artifact='note'")[0];
   check(notes?.state === "present", "a Plaud note that arrived late was collected as a new revision");
 
@@ -460,6 +464,7 @@ async function pullStep() {
   const rep = await run(["src/reportCli.ts", "--lag", "--verify-audio", "10"], env);
   check(rep.code === 0 && /3\/3 match/.test(rep.out), "report re-verified every archived audio hash");
   check(!/of_demo|Demo /.test(rep.out), "the report is redacted");
+  check(/recommended overlap: insufficient evidence — 1 eligible sample\(s\), 20 needed/.test(rep.out), "report --lag gives no window from one ordinary-pull sample");
 }
 
 main().catch((e) => {
