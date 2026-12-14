@@ -16,12 +16,18 @@ if (sub !== "rebuild" || rest.length) {
   process.exit(1);
 }
 const cfg = requirePipelineConfig();
-const lock = ArchiveLock.tryAcquire(cfg.archiveRoot);
+let lock: ArchiveLock | null;
+try {
+  lock = ArchiveLock.tryAcquire(cfg.archiveRoot, new Date(), cfg.stateDir);
+} catch (e) {
+  console.error((e as Error).message);
+  process.exit((e as Error).name === "ArchiveClaimedError" ? 3 : 1);
+}
 if (!lock) {
   console.error("archive busy: another PlaudPort process holds the archive lock");
   process.exit(3);
 }
-const ledger = new Ledger(ledgerPath(cfg.archiveRoot));
+const ledger = new Ledger(ledgerPath(cfg.archiveRoot, cfg.stateDir));
 try {
   // G7 evidence: compare the rebuilt derived tables with the index they
   // replace (counts only). Right after a pull, 0 differences is expected.

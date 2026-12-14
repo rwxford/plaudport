@@ -1,4 +1,5 @@
-import { closeSync, existsSync, statSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, lstatSync, statSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
+import { StateDirError } from "./errors.js";
 import { dirname, resolve } from "node:path";
 
 /**
@@ -38,12 +39,21 @@ function emit(op: FsOp): void {
 
 export function fsyncFile(path: string): void {
   emit({ op: "fsyncFile", path });
-  const fd = openSync(path, "r+");
+  // O_NOFOLLOW: a symlink swapped in after the write is never opened (Codex review of 5beab9e).
+  const fd = openSync(path, constants.O_RDWR | constants.O_NOFOLLOW);
+  // Close exactly once; a close error never masks an fsync error (Codex review of d785b2b).
+  let err: unknown = null;
   try {
     fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+  } catch (e) {
+    err = e;
   }
+  try {
+    closeSync(fd);
+  } catch (e) {
+    if (err === null) err = e;
+  }
+  if (err !== null) throw err;
 }
 
 /**
@@ -54,14 +64,19 @@ export function fsyncFile(path: string): void {
 export function fsyncDir(path: string): void {
   emit({ op: "fsyncDir", path });
   const fd = openSync(path, "r");
+  let err: unknown = null;
   try {
     fsyncSync(fd);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    if (code !== "EINVAL" && code !== "EISDIR" && code !== "EPERM" && code !== "EBADF") throw e;
-  } finally {
-    closeSync(fd);
+    if (code !== "EINVAL" && code !== "EISDIR" && code !== "EPERM" && code !== "EBADF") err = e;
   }
+  try {
+    closeSync(fd); // exactly once; never masks an fsync error
+  } catch (e) {
+    if (err === null) err = e;
+  }
+  if (err !== null) throw err;
 }
 
 export function renameDurable(from: string, to: string): void {
@@ -69,9 +84,70 @@ export function renameDurable(from: string, to: string): void {
   renameSync(from, to);
 }
 
+/**
+ * Create `path` with `data`, never following a symlink (Codex review of
+ * 5beab9e, F1): a symlink at `path` is refused; a stale REGULAR file (crash
+ * debris such as a leftover `*.tmp`) is removed first; the file is then
+ * created with O_CREAT|O_EXCL, so a symlink planted in between makes the
+ * create fail (EEXIST) instead of writing through it.
+ */
 export function writeRaw(path: string, data: string | Buffer): void {
   emit({ op: "write", path });
-  writeFileSync(path, data, { mode: 0o600 });
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (st?.isSymbolicLink()) throw new StateDirError(`${path} is a symlink; refusing to write through it`);
+  if (st) unlinkSync(path); // a regular leftover: replaced, as before
+  writeExclusive(path, data, 0o600);
+}
+
+/**
+ * Write every byte of `data` to `fd`. `writeSync` may write fewer bytes than
+ * asked (a short write); a single call that ignored its return value once let
+ * a 3-byte `{"n` replace a valid manifest (Codex review of d1b6731, F1).
+ * Loops until done; a call that writes nothing, or throws (e.g. ENOSPC),
+ * stops the write.
+ */
+export function writeAll(fd: number, data: string | Buffer): void {
+  const buf = typeof data === "string" ? Buffer.from(data) : data;
+  for (let off = 0; off < buf.length; ) {
+    const n = writeSync(fd, buf, off, buf.length - off);
+    if (n <= 0) throw Object.assign(new Error("short write: no progress"), { code: "EIO" });
+    off += n;
+  }
+}
+
+/**
+ * Create `path` exclusively (O_CREAT|O_EXCL: never follows a symlink) and
+ * write all of `data`, optionally fsyncing before close. On ANY failure the
+ * partial file is removed and the error rethrown, so nothing incomplete is
+ * left for a later rename or link to publish.
+ */
+export function writeExclusive(path: string, data: string | Buffer, mode: number, opts: { fsync?: boolean } = {}): void {
+  const fd = openSync(path, "wx", mode);
+  // close(2) releases the fd even when it reports an error, so it is called
+  // exactly once. On any failure — write, fsync, or the close itself — the
+  // partial file is removed and the FIRST error is rethrown; a close error
+  // never masks a write error (Codex review of d785b2b, F1).
+  let closed = false;
+  try {
+    writeAll(fd, data);
+    if (opts.fsync) fsyncSync(fd);
+    closed = true;
+    closeSync(fd);
+  } catch (err) {
+    if (!closed) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* keep the original error */
+      }
+    }
+    try {
+      unlinkSync(path);
+    } catch {
+      /* best effort: already gone */
+    }
+    throw err;
+  }
 }
 
 export function mkdirOne(path: string): void {
@@ -84,6 +160,9 @@ export function mkdirOne(path: string): void {
  * Does NOT fsync the directory; callers decide when the rename must be durable.
  */
 export function writeFileAtomic(path: string, data: string | Buffer): void {
+  // Fail closed on a symlink at the destination too, rather than silently
+  // replacing the link (the temp file itself is created by writeRaw, no-follow).
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new StateDirError(`${path} is a symlink; refusing to replace it`);
   const tmp = `${path}.tmp`;
   writeRaw(tmp, data);
   fsyncFile(tmp);

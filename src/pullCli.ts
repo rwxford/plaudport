@@ -48,7 +48,9 @@ export function parsePullArgs(argv: string[]): PullOptions {
 const USAGE = `Usage: plaudport pull [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--all] [--dry-run]
                       [--recheck-text <id>… | --recheck-text --all]
        plaudport pull --reconcile                                (whole library; archives what is missing)
-       plaudport pull --reconcile --compare-only [--since DATE]  (whole library; compares, writes nothing)
+       plaudport pull --reconcile --compare-only [--since DATE] [--until DATE]
+                                                   (lists the whole library; compares, writes nothing;
+                                                    --since/--until scope which missing ones count)
 
 A bare \`pull\` reaches back PLAUDPORT_PULL_OVERLAP_DAYS (default 14) from the newest
 recording already archived. The FIRST archive needs --all (or --since) to backfill.`;

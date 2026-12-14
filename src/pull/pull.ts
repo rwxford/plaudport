@@ -1,10 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PipelineConfig } from "../config.js";
 import { AUDIO, absDir, ledgerPath, META, recordingRelDir, reportsDir } from "../archive/layout.js";
-import { ensureDirDurable } from "../archive/fsx.js";
-import { ArchiveLock } from "../archive/lock.js";
+import { ensureDirDurable, writeExclusive } from "../archive/fsx.js";
+import { ArchiveClaimedError, ArchiveLock } from "../archive/lock.js";
+import { assertStateFor, isSplit, isWithin, maybeSynced, StateDirError, TEST_HOOKS } from "../archive/statePaths.js";
 import { ARTIFACT_FILE, ARTIFACTS, parseManifest, type Artifact, type FirstSeenBy, type Manifest } from "../archive/manifest.js";
 import {
   allocateRev,
@@ -226,13 +228,13 @@ function blank(runId: string, kind: "pull" | "reconcile", startedAt: string, dry
 /**
  * A reconciliation must cover the whole library, so a bound that would make a
  * clean result mean less than that is refused (Codex review of 3a7406e, F3).
- * `--since` is allowed only with `--compare-only`, where it scopes the check
- * and the report says so.
+ * `--since` and `--until` are allowed only with `--compare-only`, where they
+ * scope the check (local days) and the report says so.
  */
 export function reconcileOptionError(opts: PullOptions): string | null {
   if (opts.compareOnly && !opts.reconcile) return "--compare-only only works with --reconcile";
   if (!opts.reconcile) return null;
-  if (opts.until) return "--reconcile always covers the whole library; --until is not allowed with it";
+  if (opts.until && !opts.compareOnly) return "--reconcile always covers the whole library; --until is allowed only with --compare-only";
   if (opts.since && !opts.compareOnly) {
     return "--reconcile always covers the whole library; to check only recent recordings use --reconcile --compare-only --since <date>";
   }
@@ -244,6 +246,11 @@ export interface ReconcileComparison {
   /** True only when no scope was given: a clean result covers the whole library. */
   fullLibrary: boolean;
   scopeSince: string | null;
+  /** Inclusive last local day of the scope (`--until`), or null. */
+  scopeUntil: string | null;
+  /** Listed by Plaud within the scope, and how many of those the archive holds. */
+  listedInScope: number;
+  archivedInScope: number;
   /** In Plaud, not in the archive: everywhere, then within the scope. */
   missing: number;
   missingInScope: number;
@@ -279,7 +286,7 @@ async function runCompare(
   // invent one (Codex review of a76bb6a, F3). The index is only compared.
   const scan = scanArchiveMembership(root);
   const archived = scan.ids;
-  const ledger = existsSync(ledgerPath(root)) ? new Ledger(ledgerPath(root), { readonly: true }) : null;
+  const ledger = existsSync(ledgerPath(root, deps.cfg.stateDir)) ? new Ledger(ledgerPath(root, deps.cfg.stateDir), { readonly: true }) : null;
   const indexed = ledger?.allIds() ?? new Set<string>();
   ledger?.close();
   let indexDisagreements = 0;
@@ -288,8 +295,11 @@ async function runCompare(
   const window = { from: EPOCH, to: addDays(day(now()), 1) };
   report.run.window = window;
   const cmp: ReconcileComparison = {
-    fullLibrary: !opts.since,
+    fullLibrary: !opts.since && !opts.until,
     scopeSince: opts.since ?? null,
+    scopeUntil: opts.until ?? null,
+    listedInScope: 0,
+    archivedInScope: 0,
     missing: 0,
     missingInScope: 0,
     missingByMonth: {},
@@ -308,15 +318,20 @@ async function runCompare(
       for (const it of items) {
         if (listed.has(it.id)) continue;
         listed.add(it.id);
-        if (archived.has(it.id)) continue;
-        cmp.missing++;
         // Days are LOCAL, like the MCP's own date filter (PRD §4): a
         // recording at 00:30 local time on the 15th is in --since <15th>
         // whatever its UTC date (Codex review of a76bb6a, F7).
         const ymd = localYmd(it.startAt);
+        const inScope = (!opts.since || ymd >= opts.since) && (!opts.until || ymd <= opts.until);
+        if (inScope) cmp.listedInScope++;
+        if (archived.has(it.id)) {
+          if (inScope) cmp.archivedInScope++;
+          continue;
+        }
+        cmp.missing++;
         const mo = ymd.slice(0, 7);
         cmp.missingByMonth[mo] = (cmp.missingByMonth[mo] ?? 0) + 1;
-        if (!opts.since || ymd >= opts.since) cmp.missingInScope++;
+        if (inScope) cmp.missingInScope++;
       }
     }
     for (const id of archived) if (!listed.has(id)) cmp.archivedNotListed++;
@@ -339,8 +354,9 @@ async function runCompare(
   log(
     c.fullLibrary
       ? `  FULL-LIBRARY reconciliation: ${c.missing} recording(s) in Plaud are missing from the archive`
-      : `  BOUNDED comparison (recordings on/after ${c.scopeSince}) — not a full-library reconciliation: ` +
-          `${c.missingInScope} missing in scope · ${c.missing - c.missingInScope} outside it (not archived by choice)`,
+      : `  BOUNDED comparison (recordings ${c.scopeSince ? `on/after ${c.scopeSince}` : ""}${c.scopeSince && c.scopeUntil ? " and " : ""}${c.scopeUntil ? `on/before ${c.scopeUntil}` : ""}) — not a full-library reconciliation: ` +
+          `${c.listedInScope} in Plaud in scope, ${c.archivedInScope} of them archived · ${c.missingInScope} missing in scope · ` +
+          `${c.missing - c.missingInScope} outside it (not archived by choice)`,
   );
   if (c.missing) log(`  missing by month: ${Object.entries(c.missingByMonth).sort().map(([m, n]) => `${m} ${n}`).join(", ")}`);
   log(`  in the archive but no longer listed by Plaud: ${c.archivedNotListed}`);
@@ -476,13 +492,26 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     log(invalid);
     return { exitCode: EXIT.error, report };
   }
+  // Split layout: the state dir must be safe (resolved paths) and serve THIS
+  // archive, before any command reads or writes it (Codex review of 03102c6, F2/F3).
+  // Before ANY ledger or lock is opened, including --dry-run and
+  // --compare-only (Codex review of dbf528c, F4).
+  try {
+    assertStateFor(root, cfg.stateDir);
+  } catch (e) {
+    if (!(e instanceof StateDirError)) throw e;
+    report.outcome = e.claimed ? "busy" : "error";
+    report.note = e.claimed ? `archive claimed by another writer: ${e.message}` : e.message;
+    log(report.note);
+    return { exitCode: e.claimed ? EXIT.busy : EXIT.error, report };
+  }
   if (opts.reconcile && opts.compareOnly) return runCompare(opts, deps, report, now, log);
   const defectIds: string[] = [];
   const newIdList: string[] = [];
 
   // --- dry run: list and count, write nothing ---------------------------------
   if (opts.dryRun) {
-    const ledger = existsSync(ledgerPath(root)) ? new Ledger(ledgerPath(root), { readonly: true }) : null;
+    const ledger = existsSync(ledgerPath(root, deps.cfg.stateDir)) ? new Ledger(ledgerPath(root, deps.cfg.stateDir), { readonly: true }) : null;
     const known = ledger?.allIds() ?? new Set<string>();
     const window = plannedWindow(opts, readDiscoveryState(root), ledger?.maxStartAt() ?? null, cfg.overlapDays, t0);
     // Audio bytes per millisecond of recording, from what is already archived.
@@ -565,14 +594,29 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
 
   // --- 0. lock ---------------------------------------------------------------------
   ensureDirDurable(root);
-  const lock = ArchiveLock.tryAcquire(root, t0);
+  let lock: ArchiveLock | null;
+  try {
+    lock = ArchiveLock.tryAcquire(root, t0, cfg.stateDir);
+  } catch (e) {
+    if (e instanceof StateDirError) {
+      report.outcome = "error";
+      report.note = e.message;
+      log(e.message);
+      return { exitCode: EXIT.error, report };
+    }
+    if (!(e instanceof ArchiveClaimedError)) throw e;
+    report.outcome = "busy";
+    report.note = `archive claimed by another writer: ${e.message}`;
+    log(report.note);
+    return { exitCode: EXIT.busy, report };
+  }
   if (!lock) {
     report.outcome = "busy";
     report.note = "archive busy: another PlaudPort process holds the archive lock";
     log(report.note);
     return { exitCode: EXIT.busy, report };
   }
-  const ledger = new Ledger(ledgerPath(root));
+  const ledger = new Ledger(ledgerPath(root, cfg.stateDir));
   ledger.startRun(runId, kind, t0.toISOString());
   let source: RecordingSource | null = null;
   try {
@@ -806,7 +850,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
     }
     report.run.finishedAt = now().toISOString();
     if (deps.revealIds) report.samples = { defects: defectIds, newIds: newIdList };
-    const reportPath = writeReport(root, report);
+    const reportPath = writeReport(root, cfg.stateDir, report);
     ledger.finishRun(runId, {
       finished_at: report.run.finishedAt,
       window_from: report.run.window?.from ?? null,
@@ -974,12 +1018,25 @@ async function fetchAudio(
   }
 }
 
-function writeReport(root: string, report: PullReport): string | null {
+function writeReport(root: string, stateDir: string, report: PullReport): string | null {
   try {
-    const dir = reportsDir(root);
+    const dir = reportsDir(root, stateDir);
+    TEST_HOOKS.beforeWriteReport?.();
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // The real destination, checked after mkdir (a symlinked reports/ —
+    // live, dangling, or planted mid-run — must not carry the report into
+    // the archive or a synced folder): Codex review of b0c6605, F1.
+    const home = TEST_HOOKS.home ?? homedir();
+    if (
+      lstatSync(dir).isSymbolicLink() ||
+      !isWithin(stateDir, dir) ||
+      (isSplit(root, stateDir) && isWithin(root, dir)) ||
+      maybeSynced(dir, home)
+    ) {
+      return null;
+    }
     const p = join(dir, `${report.run.id}.json`);
-    writeFileSync(p, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+    writeExclusive(p, JSON.stringify(report, null, 2) + "\n", 0o600); // no symlink followed; no truncated report left
     return p;
   } catch {
     return null;

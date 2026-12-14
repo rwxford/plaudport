@@ -17,10 +17,10 @@ try {
   const src = await openMcpSource(cfg, config.requestTimeoutMs, config.allowedHosts);
   try {
     if (step === "start") {
-      const r = await g3bStart(cfg.archiveRoot, src);
+      const r = await g3bStart(cfg.archiveRoot, src, new Date(), cfg.stateDir);
       console.log(`G3b started: kept one audio URL issued ${r.issuedAt}.\nRun \`plaudport gate g3b finish\` after ${r.finishAfter}.`);
     } else {
-      const r = await g3bFinish(cfg.archiveRoot, src, { isAllowedHost });
+      const r = await g3bFinish(cfg.archiveRoot, src, { isAllowedHost, stateDir: cfg.stateDir });
       console.log(
         [
           `G3b ${r.pass ? "PASS" : "FAIL"}`,

@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { absDir, AUDIO, ledgerPath } from "./archive/layout.js";
+import { absDir, AUDIO, defaultStateDir, ledgerPath } from "./archive/layout.js";
 import { Ledger } from "./ledger/db.js";
+import { assertStateFor } from "./archive/statePaths.js";
 
 /**
  * `plaudport report` (PRD FR22, partial; P0-PLAN T9 and §7 "§13 defaults P0
@@ -91,13 +92,17 @@ export async function buildReport(
     retryReportAfter: number;
     overlapDays: number;
     textTimeoutDays: number;
+    /** Local state dir holding the ledger (default: inside the archive). */
+    stateDir?: string;
     /** Eligible samples needed before a window is recommended (default LAG_MIN_ELIGIBLE_SAMPLES). */
     minLagSamples?: number;
     rand?: () => number;
   },
 ): Promise<Report | null> {
-  if (!existsSync(ledgerPath(root))) return null;
-  const l = new Ledger(ledgerPath(root), { readonly: true });
+  // Before the ledger is opened, in either layout (Codex review of dbf528c, F4).
+  assertStateFor(root, opts.stateDir ?? defaultStateDir(root));
+  if (!existsSync(ledgerPath(root, opts.stateDir))) return null;
+  const l = new Ledger(ledgerPath(root, opts.stateDir), { readonly: true });
   try {
     const q = <T>(sql: string, ...a: unknown[]) => l.db.prepare(sql).all(...a) as T[];
     const artRows = q<{ artifact: string; state: string; n: number }>(

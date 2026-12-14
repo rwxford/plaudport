@@ -3,7 +3,10 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { PipelineConfig } from "./config.js";
 import { describeGap, readTokenExpiry } from "./jwt.js";
-import { probeLock, type LockInfo } from "./archive/lock.js";
+import { inspectClaim, probeArchiveLock, probeLock, writerId, type LockInfo, type WriterClaim } from "./archive/lock.js";
+import { archiveEntryErrors, maybeSynced, readBinding, resolveReal, stateEntryErrors, statePathErrors } from "./archive/statePaths.js";
+
+export { maybeSynced };
 import { installedVersion, resolveEntry } from "./sources/plaudMcp.js";
 
 /**
@@ -30,7 +33,20 @@ export interface DoctorEnv {
   mcpEntry: (dir: string, explicit: string) => string | null;
   readFile: (path: string) => string | null;
   freeBytes: (path: string) => number | null;
-  probeLock: (root: string) => { held: boolean; info: LockInfo | null; leftoverFile: boolean };
+  probeLock: (root: string, stateDir: string) => { held: boolean; info: LockInfo | null; leftoverFile: boolean };
+  /** Only the per-archive local lock (never a file inside the archive). */
+  probeArchiveLock: (root: string) => boolean;
+  /** The archive's writer claim, "unreadable", or null. */
+  readClaim: (root: string) => WriterClaim | "unreadable" | null;
+  writerId: (stateDir: string) => string;
+  /** Problems with the split-layout state dir, judged on resolved paths (incl. its entries). */
+  statePathErrors: (root: string, stateDir: string, home: string) => string[];
+  /** Problems with the ledger/lock/reports/gate entries inside a state dir (either layout). */
+  stateEntryErrors: (root: string, stateDir: string, home: string) => string[];
+  /** Symlinked archive state files (writer.json, discovery.json and their .tmp names). */
+  archiveEntryErrors: (root: string) => string[];
+  /** Which archive the state dir serves: matches, other, unreadable, or none yet. */
+  binding: (root: string, stateDir: string) => "matches" | "other" | "unreadable" | "none";
 }
 
 /** `nativeSqliteOk` is passed in so this module never loads the native addon itself. */
@@ -55,7 +71,19 @@ export function defaultDoctorEnv(cfg: PipelineConfig, nativeSqliteOk: () => bool
         return null;
       }
     },
-    probeLock: (root) => (existsSync(root) ? probeLock(root) : { held: false, info: null, leftoverFile: false }),
+    probeLock: (root, stateDir) => (existsSync(stateDir) ? probeLock(root, stateDir) : { held: false, info: null, leftoverFile: false }),
+    probeArchiveLock: (root) => probeArchiveLock(root),
+    readClaim: (root) => (existsSync(root) ? inspectClaim(root) : null),
+    writerId: (stateDir) => writerId(stateDir),
+    statePathErrors: (root, stateDir, home) => statePathErrors(root, stateDir, home),
+    stateEntryErrors: (root, stateDir, home) => stateEntryErrors(root, stateDir, home),
+    archiveEntryErrors: (root) => archiveEntryErrors(root),
+    binding: (root, stateDir) => {
+      const b = readBinding(stateDir);
+      if (b === null) return "none";
+      if (b === "unreadable") return "unreadable";
+      return b.archiveRoot === resolveReal(root) ? "matches" : "other";
+    },
   };
 }
 
@@ -133,7 +161,53 @@ export function runDoctor(env: DoctorEnv): { checks: Check[]; ok: boolean } {
   }
 
   // Archive lock (R7): surfaced, never broken.
-  const lk = env.probeLock(root);
+  // Local state: ledger, lock, reports, gate scratch (PLAUDPORT_STATE_DIR),
+  // judged on resolved paths (symlinks) — Codex review of 03102c6, F2.
+  const claim = env.readClaim(root);
+  let stateUnsafe = false; // then doctor must not open any lock file in the state dir either
+  if (cfg.splitState) {
+    const errs = [...env.archiveEntryErrors(root), ...env.statePathErrors(root, cfg.stateDir, env.home)];
+    stateUnsafe = errs.length > 0;
+    const bound = env.binding(root, cfg.stateDir);
+    if (errs.length) add("Local state", "fail", `${cfg.stateDir}: ${errs.join("; ")}`);
+    else if (bound === "other") add("Local state", "fail", `${cfg.stateDir} already serves a different archive — use one state dir per archive`);
+    else if (bound === "unreadable") add("Local state", "fail", `${cfg.stateDir}: its archive binding (archive.json) cannot be read`);
+    else add("Local state", "ok", `${cfg.stateDir} (ledger, lock, reports; outside the archive)`);
+    if (!claim) add("Archive writer", "ok", "unclaimed — the next pull claims it for this Mac");
+    else if (claim === "unreadable") add("Archive writer", "fail", "the archive's writer claim cannot be read — no PlaudPort may write it until `plaudport doctor --claim-archive`");
+    else if (claim.writerId === env.writerId(cfg.stateDir)) add("Archive writer", "ok", `this Mac (claimed ${claim.claimedAt})`);
+    else
+      add(
+        "Archive writer",
+        "fail",
+        `claimed by another writer (host ${claim.host}, since ${claim.claimedAt}); only one writer may use the archive. If it is retired, run \`plaudport doctor --claim-archive\``,
+      );
+  } else {
+    const entryErrs = [...env.archiveEntryErrors(root), ...(maybeSynced(root, env.home) ? [] : env.stateEntryErrors(root, cfg.stateDir, env.home))];
+    stateUnsafe = entryErrs.length > 0;
+    if (entryErrs.length) {
+      add("Local state", "fail", `${join(root, ".plaudport")}: ${entryErrs.join("; ")}`);
+    } else if (maybeSynced(root, env.home)) {
+      add("Local state", "fail", `the archive may be synced (${root}) and PLAUDPORT_STATE_DIR is unset — pull, index rebuild and the gate refuse to write the ledger, lock and reports into it; set PLAUDPORT_STATE_DIR to an unsynced local directory`);
+    } else {
+      add("Local state", "ok", `inside the archive (${join(root, ".plaudport")})`);
+    }
+    if (claim) {
+      add(
+        "Archive writer",
+        "fail",
+        claim === "unreadable"
+          ? "the archive's writer claim cannot be read — no PlaudPort may write it"
+          : `claimed by a writer with its state outside the archive (host ${claim.host}); this command has no PLAUDPORT_STATE_DIR and would be refused`,
+      );
+    }
+  }
+
+  // A legacy setup on a claimed or maybe-synced archive is refused by every
+  // command; doctor must not open the in-archive lock either (no sidecar files
+  // in the synced tree), so it probes only the per-archive local lock.
+  const avoidArchive = stateUnsafe || (!cfg.splitState && (claim !== null || maybeSynced(root, env.home)));
+  const lk = avoidArchive ? { held: env.probeArchiveLock(root), info: null, leftoverFile: false } : env.probeLock(root, cfg.stateDir);
   if (lk.held) {
     const who = lk.info ? `pid ${lk.info.pid} on ${lk.info.host}, since ${lk.info.startedAt}` : "another process";
     add("Archive lock", "warn", `held by ${who} — a pull is running (or wedged). It is never force-broken; the OS frees it when that process exits`);

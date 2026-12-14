@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { statePathErrors } from "./archive/statePaths.js";
 import { test } from "node:test";
 import { parsePipelineSettings, type PipelineConfig } from "./config.js";
 import { onBootVolume, renderDoctor, runDoctor, type DoctorEnv } from "./doctor.js";
@@ -28,6 +29,13 @@ function env(over: Partial<DoctorEnv> = {}, cfgOver: Partial<PipelineConfig> = {
         : null,
     freeBytes: () => 200e9,
     probeLock: () => ({ held: false, info: null, leftoverFile: false }),
+    readClaim: () => null,
+    probeArchiveLock: () => false,
+    writerId: () => "me",
+    statePathErrors: (root, stateDir, home) => statePathErrors(root, stateDir, home),
+    stateEntryErrors: () => [],
+    archiveEntryErrors: () => [],
+    binding: () => "none",
     ...over,
   };
 }
@@ -84,4 +92,42 @@ test("lock: a live held lock is reported with pid/host, never broken; a leftover
 
 test("low disk warns", () => {
   assert.equal(find(runDoctor(env({ freeBytes: () => 2e9 })), "Disk space").status, "warn");
+});
+
+// Split layout: PLAUDPORT_STATE_DIR outside a (possibly iCloud-synced) archive.
+const SPLIT = {
+  archiveRoot: "/Users/owner/Documents/PlaudPort Archive",
+  stateDir: "/Users/owner/Library/Application Support/PlaudPort/state",
+  splitState: true,
+};
+
+test("split layout: local state outside the archive is ok; the lock is probed where it lives", () => {
+  const probed: string[] = [];
+  const r = runDoctor(env({ probeLock: (_root, stateDir) => (probed.push(stateDir), { held: false, info: null, leftoverFile: false }) }, SPLIT));
+  assert.equal(find(r, "Local state").status, "ok");
+  assert.match(find(r, "Local state").detail, /outside the archive/);
+  assert.equal(find(r, "Archive writer").status, "ok");
+  assert.match(find(r, "Archive writer").detail, /unclaimed/);
+  assert.deepEqual(probed, [SPLIT.stateDir]);
+});
+
+test("split layout: a state dir in a synced folder fails", () => {
+  for (const stateDir of ["/Users/owner/Documents/pp-state", "/Users/owner/Library/Mobile Documents/com~apple~CloudDocs/pp", "/Users/owner/Desktop/pp"]) {
+    assert.equal(find(runDoctor(env({}, { ...SPLIT, stateDir })), "Local state").status, "fail", stateDir);
+  }
+});
+
+test("split layout: the archive's writer claim — this Mac ok, another writer fails", () => {
+  const claim = { schema: 1 as const, writerId: "me", host: "this-mac", claimedAt: "2026-12-01T00:00:00Z" };
+  assert.equal(find(runDoctor(env({ readClaim: () => claim }, SPLIT)), "Archive writer").status, "ok");
+  const other = find(runDoctor(env({ readClaim: () => ({ ...claim, writerId: "other", host: "old-mac" }) }, SPLIT)), "Archive writer");
+  assert.equal(other.status, "fail");
+  assert.match(other.detail, /--claim-archive/);
+});
+
+test("legacy layout in a synced folder: fail — writers refuse it (pilot P4)", () => {
+  const r = runDoctor(env({}, { archiveRoot: "/Users/owner/Documents/PlaudPort Archive", stateDir: "/Users/owner/Documents/PlaudPort Archive/.plaudport" }));
+  assert.equal(find(r, "Local state").status, "fail");
+  assert.match(find(r, "Local state").detail, /PLAUDPORT_STATE_DIR/);
+  assert.equal(r.checks.find((c) => c.name === "Archive writer"), undefined);
 });
