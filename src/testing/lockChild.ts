@@ -6,8 +6,14 @@
  *   hold-gc <root>                same, but DROP the reference and force GC before printing HELD
  *                                 (run with --expose-gc): the lock must survive collection
  *   write <root> <rel> <count>    spin until acquired; write <count> revisions + manifests; release
+ *   hold-raw <db>                 take ONLY a raw BEGIN EXCLUSIVE on <db> — what an older PlaudPort
+ *                                 (e.g. `main`) does with <archive>/.plaudport/lock.sqlite; print HELD
+ *   machine-id <path> [gate]      initialize/read the machine id at <path>; with <gate>, print PAUSED
+ *                                 just before publication and wait until <gate> exists; print ID <id>
  */
-import { ArchiveLock } from "../archive/lock.js";
+import Database from "better-sqlite3";
+import { existsSync } from "node:fs";
+import { ArchiveLock, ensureMachineId, TEST_HOOKS } from "../archive/lock.js";
 import { absDir } from "../archive/layout.js";
 import { cleanupRecording, commitManifest, readRecording, withRevision, writeRevision } from "../archive/revision.js";
 
@@ -53,6 +59,21 @@ if (mode === "hold") {
   }
   lock.release();
   process.stdout.write("DONE\n");
+} else if (mode === "hold-raw") {
+  const db = new Database(root!, { timeout: 0 });
+  db.exec("BEGIN EXCLUSIVE");
+  process.stdout.write("HELD\n");
+  setInterval(() => db, 1 << 30);
+} else if (mode === "machine-id") {
+  const gate = rel;
+  if (gate) {
+    TEST_HOOKS.beforeMachineIdPublish = () => {
+      process.stdout.write("PAUSED\n");
+      const cell = new Int32Array(new SharedArrayBuffer(4));
+      while (!existsSync(gate)) Atomics.wait(cell, 0, 0, 10);
+    };
+  }
+  process.stdout.write(`ID ${ensureMachineId(root!)}\n`);
 } else {
   process.exit(2);
 }

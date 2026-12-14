@@ -127,9 +127,12 @@ export class ArchiveLock {
     ensureDirDurable(hostLockDir());
     const archiveDb = lockFile(hostLockPath(root));
     if (!archiveDb) return null;
-    ensureDirDurable(stateDir);
+    // Everything after the per-archive lock is inside its cleanup scope: a
+    // failed setup (e.g. ENOTDIR for the state dir) must not leak it (Codex
+    // review of 415e9c6, F2).
     let db: Database.Database | null;
     try {
+      ensureDirDurable(stateDir);
       db = lockFile(lockDbPath(root, stateDir));
     } catch (e) {
       unlockFile(archiveDb);
@@ -149,6 +152,14 @@ export class ArchiveLock {
     HELD.add(lock);
     try {
       if (split) {
+        // A writer that takes only the original in-archive SQLite lock (any
+        // version, e.g. `main`) may be running: report busy BEFORE publishing a
+        // first claim or a replacement, so a busy result never changes
+        // writer.json (Codex review of 415e9c6, F1).
+        if (legacyLockHeld(root)) {
+          lock.release();
+          return null;
+        }
         checkBinding(root, stateDir, { create: true }); // one archive per state dir (F3)
         if (takeClaim) replaceClaim(root, stateDir, now);
         else {
@@ -158,11 +169,6 @@ export class ArchiveLock {
             TEST_HOOKS.beforeFirstClaim?.();
             if (!createClaimExclusive(root, stateDir, now)) refuseUnlessMine(readClaimState(root), split, stateDir);
           } else refuseUnlessMine(st, split, stateDir);
-        }
-        // A legacy-layout writer (lock inside the archive) may already be running.
-        if (legacyLockHeld(root)) {
-          lock.release();
-          return null;
         }
       } else {
         // Legacy layout: a claim that appeared while we took the lock still wins.
@@ -291,7 +297,7 @@ export class ArchiveClaimedError extends Error {
 const claimPath = (root: string) => join(archiveStateDir(root), "writer.json");
 
 /** Test seam: runs between "no claim yet" and creating the first one. */
-export const TEST_HOOKS: { beforeFirstClaim?: () => void; home?: string } = {};
+export const TEST_HOOKS: { beforeFirstClaim?: () => void; beforeMachineIdPublish?: () => void; home?: string } = {};
 
 /**
  * This Mac's PlaudPort identity: a random id created once in the unsynced
@@ -305,25 +311,60 @@ export function machineIdPath(home: string = homedir(), platform: NodeJS.Platfor
 }
 
 function machineId(): string {
-  const p = machineIdPath();
+  return ensureMachineId(machineIdPath());
+}
+
+/**
+ * Read this Mac's machine id at `p`, creating it on first use. Publication is
+ * atomic (Codex review of 415e9c6, F3): the id is written and fsynced to a
+ * unique owner-only temp file in the same folder, then hard-linked into
+ * place, so `p` never exists without its full contents and an existing id is
+ * never replaced. A concurrent loser (EEXIST) reads the winner's id. A temp
+ * left by an initializer interrupted before publication is harmless: the next
+ * one publishes its own. An EMPTY file at `p` can only be the window of an
+ * older version's non-atomic create; it is not an id, so it is removed and
+ * initialization retried.
+ */
+export function ensureMachineId(p: string): string {
   const valid = (v: string) => /^[0-9a-f]{32}$/.test(v);
-  if (!existsSync(p)) {
-    ensureDirDurable(dirname(p));
-    try {
-      const fd = openSync(p, "wx", 0o600); // first writer wins; never replaced
-      try {
-        writeSync(fd, randomBytes(16).toString("hex") + "\n");
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (existsSync(p)) {
+      const v = readFileSync(p, "utf8").trim();
+      if (valid(v)) return v;
+      if (v === "") {
+        try {
+          unlinkSync(p);
+        } catch {
+          /* someone else removed it */
+        }
+        continue;
       }
+      throw new Error(`PlaudPort's machine id (${p}) is damaged; remove it and run \`plaudport doctor --claim-archive\``);
+    }
+    ensureDirDurable(dirname(p));
+    const tmp = `${p}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    const fd = openSync(tmp, "wx", 0o600);
+    try {
+      writeSync(fd, randomBytes(16).toString("hex") + "\n");
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      TEST_HOOKS.beforeMachineIdPublish?.();
+      linkSync(tmp, p); // atomic; never replaces an existing id
+      fsyncDir(dirname(p));
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; // lost the race: read the winner's id
+    } finally {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* ignore */
+      }
     }
   }
-  const v = readFileSync(p, "utf8").trim();
-  if (!valid(v)) throw new Error(`PlaudPort's machine id (${p}) is damaged; remove it and run \`plaudport doctor --claim-archive\``);
-  return v;
+  throw new Error(`could not initialize PlaudPort's machine id (${p})`);
 }
 
 /** Which writer this is: this Mac's machine id + the absolute state dir. Stable across host-name changes. */

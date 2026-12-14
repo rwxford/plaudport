@@ -7,7 +7,7 @@ import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { absDir, archiveStateDir, AUDIO, ledgerPath } from "./archive/layout.js";
-import { ArchiveClaimedError, ArchiveLock, claimArchive, inspectClaim, machineIdPath, readClaim, TEST_HOOKS, writerId } from "./archive/lock.js";
+import { ArchiveClaimedError, ArchiveLock, claimArchive, ensureMachineId, inspectClaim, machineIdPath, readClaim, TEST_HOOKS, writerId } from "./archive/lock.js";
 import { StateDirError } from "./archive/statePaths.js";
 import { defaultDoctorEnv, runDoctor } from "./doctor.js";
 import { parsePullArgs } from "./pullCli.js";
@@ -503,4 +503,107 @@ test("[pilot P4] a run without PLAUDPORT_STATE_DIR on an archive that may be syn
   const ok = await runPull({ since: "2026-11-01", until: "2026-11-02" }, { cfg: cfgFor(root, join(home, "state"), home), openSource: () => fake.open(), isAllowedHost: allow, now: () => T, log: () => {} });
   assert.equal(ok.exitCode, EXIT.ok);
   assert.deepEqual(walk(root).filter((f) => STATE_FILE.test(f)), []);
+});
+
+// --- Codex review of 415e9c6 ------------------------------------------------------
+
+/** A child process whose stdout lines can be awaited one by one. */
+function lines(args: string[]) {
+  const proc = spawn(process.execPath, ["--import", "tsx", CHILD, ...args], { stdio: ["ignore", "pipe", "inherit"] });
+  const queue: string[] = [];
+  const waiters: ((l: string) => void)[] = [];
+  let buf = "";
+  proc.stdout!.on("data", (d) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const l = buf.slice(0, i);
+      buf = buf.slice(i + 1);
+      const w = waiters.shift();
+      if (w) w(l);
+      else queue.push(l);
+    }
+  });
+  const exited = new Promise<number | null>((r) => proc.on("exit", (c) => r(c)));
+  const next = () => new Promise<string>((r) => (queue.length ? r(queue.shift()!) : waiters.push(r)));
+  return { proc, next, exited };
+}
+
+test("[codex 415e9c6 F1] a writer holding only the original in-archive lock (e.g. `main`): first claim and claim transfer report busy and leave writer.json untouched", async () => {
+  const s = setup();
+  mkdirSync(archiveStateDir(s.root), { recursive: true });
+  const legacyDb = join(archiveStateDir(s.root), "lock.sqlite");
+  const claimFile = join(archiveStateDir(s.root), "writer.json");
+
+  // (a) no claim yet: a first split writer must not publish one while busy.
+  let h = lines(["hold-raw", legacyDb]);
+  try {
+    assert.equal(await h.next(), "HELD");
+    assert.equal(ArchiveLock.tryAcquire(s.root, T, s.stateDir), null, "busy");
+    assert.equal(existsSync(claimFile), false, "no claim published by a busy writer");
+  } finally {
+    h.proc.kill("SIGKILL");
+    await h.exited;
+  }
+
+  // (b) an existing claim: a busy transfer keeps it byte-for-byte.
+  const a = ArchiveLock.tryAcquire(s.root, T, s.stateDir)!;
+  a.release();
+  const before = readFileSync(claimFile);
+  h = lines(["hold-raw", legacyDb]);
+  try {
+    assert.equal(await h.next(), "HELD");
+    assert.equal(claimArchive(s.root, join(s.home, "state-b"), T), "busy");
+    assert.deepEqual(readFileSync(claimFile), before, "writer.json unchanged, byte for byte");
+    assert.equal(ArchiveLock.tryAcquire(s.root, T, s.stateDir), null, "the claimant is busy too, claim unchanged");
+    assert.deepEqual(readFileSync(claimFile), before);
+  } finally {
+    h.proc.kill("SIGKILL");
+    await h.exited;
+  }
+});
+
+test("[codex 415e9c6 F2] a failed state-dir setup (ENOTDIR) releases the per-archive lock; an immediate retry in the same process succeeds", () => {
+  const s = setup();
+  const file = join(s.home, "not-a-dir");
+  writeFileSync(file, "x");
+  assert.throws(() => ArchiveLock.tryAcquire(s.root, T, join(file, "state")), (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOTDIR");
+  const lock = ArchiveLock.tryAcquire(s.root, T, s.stateDir);
+  assert.ok(lock, "the per-archive lock was not leaked");
+  lock!.release();
+});
+
+test("[codex 415e9c6 F3] machine id: published atomically — a paused first initializer exposes no file, both processes get the same id; an interrupted one leaves the next free to succeed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pp-mid-")); // disposable, never the real app-support folder
+  const p = join(dir, "machine-id");
+  const gate = join(dir, "go");
+  const first = lines(["machine-id", p, gate]);
+  assert.equal(await first.next(), "PAUSED");
+  assert.equal(existsSync(p), false, "nothing visible before publication (no empty file)");
+  const second = lines(["machine-id", p]);
+  const idB = (await second.next()).replace(/^ID /, "");
+  assert.match(idB, /^[0-9a-f]{32}$/);
+  writeFileSync(gate, "");
+  const idA = (await first.next()).replace(/^ID /, "");
+  assert.equal(idA, idB, "the loser reads the winner's id");
+  assert.equal(readFileSync(p, "utf8").trim(), idB);
+  assert.equal(await first.exited, 0);
+  assert.equal(await second.exited, 0);
+  assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith(".tmp")), [], "no temp files left");
+
+  // Interrupted before publication: killed while paused, nothing published.
+  const p2 = join(dir, "machine-id-2");
+  const dead = lines(["machine-id", p2, join(dir, "never")]);
+  assert.equal(await dead.next(), "PAUSED");
+  dead.proc.kill("SIGKILL");
+  await dead.exited;
+  assert.equal(existsSync(p2), false);
+  const id2 = ensureMachineId(p2);
+  assert.match(id2, /^[0-9a-f]{32}$/, "the next initialization succeeds");
+  assert.equal(ensureMachineId(p2), id2, "and is stable");
+
+  // An empty file (an older version's non-atomic window) is not an id: replaced by a full one.
+  const p3 = join(dir, "machine-id-3");
+  writeFileSync(p3, "");
+  assert.match(ensureMachineId(p3), /^[0-9a-f]{32}$/);
 });
