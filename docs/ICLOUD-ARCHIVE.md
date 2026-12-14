@@ -42,9 +42,12 @@ archive (for example the pilot) its own `PLAUDPORT_STATE_DIR`.
 
 ## One writer per archive
 
-- On one Mac, the lock in the state dir stops a second `pull` (or `index
-  rebuild`, or `doctor --claim-archive`) while one is running. Exit code 3:
-  "archive busy".
+- On one Mac, every writer also takes a **per-archive lock**, keyed by the
+  archive's real path and kept in an unsynced per-user folder
+  (`~/Library/Application Support/PlaudPort/locks`). A second `pull`,
+  `index rebuild` or `doctor --claim-archive` for the same archive waits,
+  exit code 3 "archive busy", whatever state dir it uses. So a claim can't be
+  moved while the current writer is running.
 - Across Macs, iCloud has no locking. The first pull records a **writer
   claim** in the archive. That first claim is created atomically, so two
   first-time writers can't both win, and it never replaces an existing claim.
@@ -59,12 +62,26 @@ archive (for example the pilot) its own `PLAUDPORT_STATE_DIR`.
 - To move the archive to a new writer (a new Mac, or a renamed one), retire the
   old writer first, then run `plaudport doctor --claim-archive` on the new
   one.
+- A writer is identified by a random **machine id**, created once in
+  `~/Library/Application Support/PlaudPort/machine-id`, together with its
+  state dir. It is not the host name, which macOS changes with the network.
+  The host name in the claim is only a label for people.
 - Wiping and recreating the state dir **at the same path on the same Mac**
   keeps the claim. `plaudport index rebuild` then rebuilds the ledger from the
   manifests (FR14c).
 - The claim can't stop two Macs that both start writing before either claim
   has synced. The rule is still one writer; the claim catches mistakes, not a
   race.
+
+## The gate's signed URL
+
+`plaudport gate g3b start` keeps one signed audio URL until `finish`. It is
+written only to `gate/` in the local state dir, never to the archive. Before
+it fetches or writes the URL, the gate refuses:
+- a run without `PLAUDPORT_STATE_DIR` on an archive that is claimed or may be
+  synced (an old in-archive ledger would otherwise lead it to write there);
+- a `gate/` folder or kept-URL file that resolves outside the local state dir,
+  for example through a symlink.
 
 ## Offloaded audio ("Remove Download", "Optimize Mac Storage")
 

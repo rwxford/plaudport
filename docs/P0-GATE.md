@@ -105,7 +105,8 @@ only and does not stand in for the full-library G1c or G6. The steps (P1–P10)
 are in [`ICLOUD-ARCHIVE.md`](ICLOUD-ARCHIVE.md#pilot-before-any-migration).
 
 - **On hold:** until the split-state PR's review approves its exact head
-  (Codex requested changes at `03102c6`).
+  (Codex requested changes at `03102c6` and `79633e7`). The owner ran P1–P4
+  on `79633e7` on 2026-12-14; those 8 recordings are now in iCloud Drive.
 - **Archive:** a separate test archive at `~/Documents/PlaudPort Pilot`, with
   its state in `~/Library/Application Support/PlaudPort/pilot-state`. The
   existing archive is untouched.
@@ -130,13 +131,13 @@ are in [`ICLOUD-ARCHIVE.md`](ICLOUD-ARCHIVE.md#pilot-before-any-migration).
 
 | Step | Result |
 |---|---|
-| P1 preflight | pending |
-| P2 pilot pull (D) | pending |
-| P3 checksums | pending |
-| P4 no local state in the synced tree | pending |
-| P5 Finder shows uploaded | pending |
-| P6 Remove Download (dataless count) | pending |
-| P7 second pull, audio offloaded: no re-download, no duplicates | pending |
+| P1 preflight | **pass** (owner, 2026-12-14, head `79633e7`): Local state ✓ outside the archive, Archive writer ✓ unclaimed, lock free |
+| P2 pilot pull (D = 2026-12-11, `--since D --until D`) | **pass**: listed 8 (1 page), new 8, audio 8 ok / 0 failed, text +26 artifacts, 49 requests, 0 rate-limited |
+| P3 checksums | **pass**: `report --verify-audio 100` 8/8 match |
+| P4 no local state in the synced tree | **FAIL — open**: the `find` counted **6** matching paths, expected 0. The same flow on synthetic data leaves 0, so the 6 are not yet explained. P4 stays open until they are identified and a rerun finds **0** unexpected files. The pilot is **paused here**; the P6 and P7 results below were taken before the pause and are recorded as observed. |
+| P5 Finder shows uploaded | not recorded on its own; P6 succeeding implies it, because macOS can only remove the download of a file iCloud already holds |
+| P6 Remove Download (dataless count) | **pass** (owner, 2026-12-14): `ls -lO … \| grep -c dataless` = **8** of 8 |
+| P7 second pull, audio offloaded: no re-download, no duplicates | **blocked, then fixed**: on `79633e7` the bounded pull was refused as "claimed by another writer" — the same Mac, but the writer id included `os.hostname()`, which macOS changes with the network. Fixed by a machine id that doesn't depend on the host name. **Pending:** the pilot is **paused at P4** (Codex, 2026-12-14). P7 is rerun on the approved head after P4 passes; it needs one `doctor --claim-archive` first, because the pilot claim still carries the old-style id |
 | P8 compare-only: 0 missing in scope | pending |
 | P9 sample retrieved and re-verified | pending |
 | P10 rebuild into a fresh local ledger | pending |

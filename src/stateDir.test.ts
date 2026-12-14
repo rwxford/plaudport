@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { absDir, archiveStateDir, AUDIO, ledgerPath } from "./archive/layout.js";
-import { ArchiveClaimedError, ArchiveLock, claimArchive, inspectClaim, readClaim, TEST_HOOKS } from "./archive/lock.js";
+import { ArchiveClaimedError, ArchiveLock, claimArchive, inspectClaim, machineIdPath, readClaim, TEST_HOOKS, writerId } from "./archive/lock.js";
 import { StateDirError } from "./archive/statePaths.js";
 import { defaultDoctorEnv, runDoctor } from "./doctor.js";
 import { parsePullArgs } from "./pullCli.js";
@@ -249,42 +250,42 @@ test("[codex 03102c6 F1] a legacy-layout command cannot write a claimed archive,
   assert.deepEqual(walk(s.root).filter((f) => STATE_FILE.test(f)), [], "the refused legacy command created no lock or ledger in the archive");
 });
 
-test("[codex 03102c6 F1] a split writer refuses while a legacy-layout writer holds the in-archive lock; afterwards the claim wins", async () => {
+test("[codex 03102c6 F1] a split writer refuses while a legacy-layout writer holds the lock; afterwards the claim wins", async () => {
   const s = setup();
-  const h = holder(["hold", s.root]); // legacy layout: lock inside the archive, no claim yet
+  const h = holder(["hold", s.root]); // legacy layout: no claim yet
   try {
     assert.equal(await h.line, "HELD");
     assert.equal(ArchiveLock.tryAcquire(s.root, T, s.stateDir), null, "busy while the legacy writer runs");
+    assert.equal(readClaim(s.root), null, "and nothing claimed while busy");
   } finally {
     h.proc.kill("SIGKILL");
     await new Promise((r) => h.proc.on("exit", r));
   }
+  const ok = ArchiveLock.tryAcquire(s.root, T, s.stateDir);
+  assert.ok(ok, "free once the legacy writer exits");
+  ok!.release();
   assert.ok(readClaim(s.root), "the split writer's claim was recorded");
   assert.throws(() => ArchiveLock.tryAcquire(s.root), ArchiveClaimedError, "the next legacy run is refused");
-  const ok = ArchiveLock.tryAcquire(s.root, T, s.stateDir);
-  assert.ok(ok);
-  ok!.release();
 });
 
-test("[codex 03102c6 F1] two first-time split writers interleaved: the first claim is created atomically and never replaced", () => {
+test("[codex 03102c6 F1] first claim is atomic: another Mac's claim arriving (via sync) between check and create is never replaced", () => {
   const s = setup();
-  const otherState = join(s.home, "other-state");
-  let inner: ArchiveLock | null = null;
+  const other = { schema: 1, writerId: "0123456789abcdef", host: "other-mac", claimedAt: "2026-12-13T00:00:00.000Z" };
   TEST_HOOKS.beforeFirstClaim = () => {
     TEST_HOOKS.beforeFirstClaim = undefined;
-    inner = ArchiveLock.tryAcquire(s.root, T, otherState); // the other writer claims in between
+    mkdirSync(archiveStateDir(s.root), { recursive: true });
+    writeFileSync(join(archiveStateDir(s.root), "writer.json"), JSON.stringify(other)); // as iCloud would deliver it
   };
   try {
-    assert.throws(() => ArchiveLock.tryAcquire(s.root, T, s.stateDir), ArchiveClaimedError, "the loser is refused");
+    assert.throws(() => ArchiveLock.tryAcquire(s.root, T, s.stateDir), ArchiveClaimedError, "this writer loses");
   } finally {
     TEST_HOOKS.beforeFirstClaim = undefined;
-    (inner as ArchiveLock | null)?.release();
   }
-  assert.ok(inner, "the other writer won");
-  const c = inspectClaim(s.root);
-  assert.ok(c && c !== "unreadable");
+  assert.deepEqual(inspectClaim(s.root), other, "the existing claim was not replaced");
   assert.equal(readdirSync(archiveStateDir(s.root)).filter((n) => n.endsWith(".tmp")).length, 0, "no temp debris");
-  assert.throws(() => ArchiveLock.tryAcquire(s.root, T, s.stateDir), ArchiveClaimedError);
+  // On ONE Mac, two state dirs cannot even interleave: the per-archive lock serializes them.
+  const a = ArchiveLock.tryAcquire(join(s.home, "unused"), T); // unrelated archive: unaffected
+  a?.release();
 });
 
 test("[codex 03102c6 F1] an unreadable claim refuses every writer until the owner moves it", async () => {
@@ -387,4 +388,99 @@ test("[codex 03102c6 F4] pilot runs stay inside day D: bounded pulls never fetch
     { listed: 1, archived: 1, missing: 0, full: false },
   );
   assert.equal(walk(cfg.archiveRoot).filter((f) => f.endsWith("/audio.mp3")).length, 1, "the later day's recording was never downloaded");
+});
+
+// --- Codex review of 79633e7 ------------------------------------------------------
+
+test("[codex 79633e7 F1] a claim transfer while the current writer holds its lock is busy and preserves the claim; one writer per archive on this Mac", async () => {
+  const s = setup();
+  const stateB = join(s.home, "state-b");
+  const a = ArchiveLock.tryAcquire(s.root, T, s.stateDir)!; // writer A: claims and holds
+  const claimA = inspectClaim(s.root);
+  try {
+    assert.equal(claimArchive(s.root, stateB, T), "busy", "the transfer waits for A");
+    assert.deepEqual(inspectClaim(s.root), claimA, "A's claim is untouched");
+    assert.throws(() => ArchiveLock.tryAcquire(s.root, T, stateB), ArchiveClaimedError);
+    assert.ok(a.held);
+    a.assertHeld();
+  } finally {
+    a.release();
+  }
+  const moved = claimArchive(s.root, stateB, T);
+  assert.ok(moved !== "busy");
+  const b = ArchiveLock.tryAcquire(s.root, T, stateB)!;
+  try {
+    assert.ok(b.held);
+    // While B holds, A can neither write nor take the claim back.
+    assert.throws(() => ArchiveLock.tryAcquire(s.root, T, s.stateDir), ArchiveClaimedError);
+    assert.equal(claimArchive(s.root, s.stateDir, T), "busy");
+    assert.throws(() => ArchiveLock.tryAcquire(s.root, T), ArchiveClaimedError, "a legacy-layout command is refused before it touches a lock");
+  } finally {
+    b.release();
+  }
+});
+
+test("[codex 79633e7 F2] gate: a legacy-layout run on a claimed archive (old ledger still in it) stores no signed URL in the archive", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pp-home-"));
+  const root = join(home, "Archive");
+  const fake = new FakePlaud({ recordings: [fakeRecording(1, "2026-11-02T09:00:00")] });
+  const run = (c: PipelineConfig) => runPull({ since: "2026-11-01" }, { cfg: c, openSource: () => fake.open(), isAllowedHost: allow, now: () => T, log: () => {} });
+  assert.equal((await run(cfgFor(root))).exitCode, EXIT.ok); // legacy: ledger inside the archive
+  const split = cfgFor(root, join(home, "state"));
+  assert.equal((await run(split)).exitCode, EXIT.ok); // switched to split: claims the archive
+  assert.ok(existsSync(join(root, ".plaudport", "ledger.sqlite")), "the old in-archive ledger is still there");
+  const src = await fake.open();
+  try {
+    const before = fake.state().calls.get_file ?? 0;
+    await assert.rejects(() => g3bStart(root, src, T), StateDirError); // no PLAUDPORT_STATE_DIR
+    assert.equal(fake.state().calls.get_file ?? 0, before, "no URL was fetched");
+  } finally {
+    await src.close();
+  }
+  assert.equal(existsSync(join(root, ".plaudport", "gate")), false, "no gate scratch in the archive");
+});
+
+test("[codex 79633e7 F2] gate: a legacy archive that may be synced, and a symlinked gate/ in split state, are refused before any URL is fetched or written", async () => {
+  // (a) legacy layout in a maybe-synced folder
+  const home = mkdtempSync(join(tmpdir(), "pp-home-"));
+  const synced = join(home, "Documents", "Legacy Archive");
+  const fake = new FakePlaud({ recordings: [fakeRecording(1, "2026-11-02T09:00:00")] });
+  await runPull({ since: "2026-11-01" }, { cfg: cfgFor(synced), openSource: () => fake.open(), isAllowedHost: allow, now: () => T, log: () => {} });
+  const src = await fake.open();
+  try {
+    await assert.rejects(() => g3bStart(synced, src, T, join(synced, ".plaudport"), home), /may be synced/);
+    assert.equal(existsSync(join(synced, ".plaudport", "gate")), false);
+
+    // (b) split state whose gate/ is a symlink into the archive
+    const s = setup();
+    await s.pull({ since: "2026-11-01" }, T);
+    mkdirSync(join(s.root, ".plaudport", "trap"), { recursive: true });
+    rmSync(join(s.stateDir, "gate"), { recursive: true, force: true });
+    symlinkSync(join(s.root, ".plaudport", "trap"), join(s.stateDir, "gate"));
+    const src2 = await s.fake.open();
+    try {
+      const before = s.fake.state().calls.get_file ?? 0;
+      await assert.rejects(() => g3bStart(s.root, src2, T, s.stateDir), /resolves outside the local state dir/);
+      assert.equal(s.fake.state().calls.get_file ?? 0, before, "no URL was fetched");
+    } finally {
+      await src2.close();
+    }
+    assert.deepEqual(readdirSync(join(s.root, ".plaudport", "trap")), [], "nothing written through the symlink");
+  } finally {
+    await src.close();
+  }
+});
+
+test("[pilot 2026-12-14] the writer id does not depend on the host name: one Mac stays one writer when macOS renames its host", async () => {
+  const s = setup();
+  await s.pull({ since: "2026-11-01" }, T);
+  const id = readFileSync(machineIdPath(), "utf8").trim();
+  assert.match(id, /^[0-9a-f]{32}$/);
+  const expected = createHash("sha256").update(`${id}\0${s.stateDir}`).digest("hex").slice(0, 16);
+  assert.equal(writerId(s.stateDir), expected, "machine id + state dir only — no host name");
+  // The claim's host is a label for people; it changing (as macOS does with the
+  // network) must not make this Mac a different writer.
+  const p = join(archiveStateDir(s.root), "writer.json");
+  writeFileSync(p, JSON.stringify({ ...JSON.parse(readFileSync(p, "utf8")), host: "renamed-host.lan" }));
+  assert.equal((await s.pull({}, new Date(T.getTime() + H))).exitCode, EXIT.ok);
 });

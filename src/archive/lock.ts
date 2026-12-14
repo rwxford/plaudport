@@ -1,11 +1,11 @@
 import Database from "better-sqlite3";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, linkSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
-import { hostname } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir, hostname } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { ensureDirDurable, fsyncDir, writeFileAtomic } from "./fsx.js";
 import { archiveStateDir, defaultStateDir, lockDbPath, lockInfoPath } from "./layout.js";
-import { assertStatePaths, checkBinding, isSplit } from "./statePaths.js";
+import { assertStatePaths, checkBinding, isSplit, resolveReal } from "./statePaths.js";
 
 export { isSplit };
 
@@ -44,9 +44,51 @@ export interface LockInfo {
  */
 const HELD = new Set<ArchiveLock>();
 
+/**
+ * The per-ARCHIVE local lock (Codex review of 79633e7, F1). The state-dir
+ * lock only excludes writers sharing one state dir, so two state dirs on the
+ * same Mac — e.g. an old writer still running while `doctor --claim-archive`
+ * moves the claim to a new one — could both write. Every writer, in either
+ * layout, and every claim transfer therefore also takes one OS lock keyed by
+ * the archive's canonical (resolved) path, in an unsynced per-user dir.
+ */
+export function hostLockDir(home: string = homedir(), platform: NodeJS.Platform = process.platform): string {
+  return platform === "darwin" ? join(home, "Library", "Application Support", "PlaudPort", "locks") : join(home, ".local", "share", "plaudport", "locks");
+}
+export function hostLockPath(root: string): string {
+  return join(hostLockDir(), `archive-${createHash("sha256").update(resolveReal(root)).digest("hex").slice(0, 24)}.sqlite`);
+}
+
+/** BEGIN EXCLUSIVE on `path`, non-blocking: the open db, or null when another holder has it. */
+function lockFile(path: string): Database.Database | null {
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(path, { timeout: 0 });
+    db.exec("BEGIN EXCLUSIVE");
+    return db;
+  } catch (e) {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+    if (isBusy(e)) return null;
+    throw e;
+  }
+}
+
+function unlockFile(db: Database.Database): void {
+  try {
+    db.exec("ROLLBACK");
+  } finally {
+    db.close();
+  }
+}
+
 export class ArchiveLock {
   private constructor(
     private db: Database.Database | null,
+    private archiveDb: Database.Database | null,
     readonly root: string,
     readonly info: LockInfo,
   ) {}
@@ -71,19 +113,22 @@ export class ArchiveLock {
     // A claimed archive is written only by its claimant: refuse before creating
     // a lock file anywhere (F1 — a legacy-mode command must not slip past it).
     if (!takeClaim) refuseUnlessMine(readClaimState(root), split, stateDir);
+    // The per-archive lock first: one writer (or claim transfer) per archive
+    // on this Mac, whatever state dir it uses.
+    ensureDirDurable(hostLockDir());
+    const archiveDb = lockFile(hostLockPath(root));
+    if (!archiveDb) return null;
     ensureDirDurable(stateDir);
-    let db: Database.Database | null = null;
+    let db: Database.Database | null;
     try {
-      db = new Database(lockDbPath(root, stateDir), { timeout: 0 });
-      db.exec("BEGIN EXCLUSIVE");
+      db = lockFile(lockDbPath(root, stateDir));
     } catch (e) {
-      try {
-        db?.close();
-      } catch {
-        /* ignore */
-      }
-      if (isBusy(e)) return null;
+      unlockFile(archiveDb);
       throw e;
+    }
+    if (!db) {
+      unlockFile(archiveDb);
+      return null;
     }
     const info: LockInfo = { pid: process.pid, host: hostname(), startedAt: now.toISOString() };
     try {
@@ -91,7 +136,7 @@ export class ArchiveLock {
     } catch {
       /* informational only */
     }
-    const lock = new ArchiveLock(db, root, info);
+    const lock = new ArchiveLock(db, archiveDb, root, info);
     HELD.add(lock);
     try {
       if (split) {
@@ -132,12 +177,15 @@ export class ArchiveLock {
 
   release(): void {
     if (!this.db) return;
+    const db = this.db;
+    const archiveDb = this.archiveDb;
+    this.db = null;
+    this.archiveDb = null;
+    HELD.delete(this);
     try {
-      this.db.exec("ROLLBACK");
+      unlockFile(db);
     } finally {
-      this.db.close();
-      this.db = null;
-      HELD.delete(this);
+      if (archiveDb) unlockFile(archiveDb);
     }
   }
 }
@@ -163,14 +211,22 @@ export function probeLock(root: string, stateDir: string = defaultStateDir(root)
       info = null;
     }
   }
-  if (!existsSync(lockDbPath(root, stateDir))) return { held: false, info, leftoverFile: existsSync(infoPath) };
-  const db = new Database(lockDbPath(root, stateDir), { timeout: 0 });
+  // Held if this state dir's lock OR the archive's per-archive lock is taken
+  // (a writer using another state dir on this Mac holds only the latter).
+  const held = probeFile(lockDbPath(root, stateDir)) || probeFile(hostLockPath(root));
+  return held ? { held: true, info, leftoverFile: false } : { held: false, info, leftoverFile: existsSync(infoPath) };
+}
+
+/** Is an existing lock file held by someone? Never creates it. */
+function probeFile(path: string): boolean {
+  if (!existsSync(path)) return false;
+  const db = new Database(path, { timeout: 0, fileMustExist: true });
   try {
     db.exec("BEGIN EXCLUSIVE");
     db.exec("ROLLBACK");
-    return { held: false, info, leftoverFile: existsSync(infoPath) };
+    return false;
   } catch (e) {
-    if (isBusy(e)) return { held: true, info, leftoverFile: false };
+    if (isBusy(e)) return true;
     throw e;
   } finally {
     db.close();
@@ -184,7 +240,8 @@ export function probeLock(root: string, stateDir: string = defaultStateDir(root)
  * a writer that uses another state dir — another Mac syncing the same archive,
  * or a command run without `PLAUDPORT_STATE_DIR`. The archive therefore records
  * which writer owns it: `<root>/.plaudport/writer.json`, holding an id derived
- * from this host's name and the absolute state dir (no secrets, no paths).
+ * from this Mac's PlaudPort machine id and the absolute state dir (no secrets,
+ * no paths; the recorded host name is a label for people only).
  *
  * - No claim: the legacy layout works as before; the first split-mode writer
  *   creates the claim ATOMICALLY (hard link of a complete file), so two
@@ -227,8 +284,42 @@ const claimPath = (root: string) => join(archiveStateDir(root), "writer.json");
 /** Test seam: runs between "no claim yet" and creating the first one. */
 export const TEST_HOOKS: { beforeFirstClaim?: () => void } = {};
 
-export function writerId(stateDir: string, host = hostname()): string {
-  return createHash("sha256").update(`${host}\0${resolve(stateDir)}`).digest("hex").slice(0, 16);
+/**
+ * This Mac's PlaudPort identity: a random id created once in the unsynced
+ * per-user app-support folder. NOT the host name — macOS changes
+ * `os.hostname()` with the network (e.g. `name.local` at home, a DHCP name
+ * elsewhere), which made one Mac look like another writer (owner's pilot,
+ * 2026-12-14).
+ */
+export function machineIdPath(home: string = homedir(), platform: NodeJS.Platform = process.platform): string {
+  return join(dirname(hostLockDir(home, platform)), "machine-id");
+}
+
+function machineId(): string {
+  const p = machineIdPath();
+  const valid = (v: string) => /^[0-9a-f]{32}$/.test(v);
+  if (!existsSync(p)) {
+    ensureDirDurable(dirname(p));
+    try {
+      const fd = openSync(p, "wx", 0o600); // first writer wins; never replaced
+      try {
+        writeSync(fd, randomBytes(16).toString("hex") + "\n");
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+  }
+  const v = readFileSync(p, "utf8").trim();
+  if (!valid(v)) throw new Error(`PlaudPort's machine id (${p}) is damaged; remove it and run \`plaudport doctor --claim-archive\``);
+  return v;
+}
+
+/** Which writer this is: this Mac's machine id + the absolute state dir. Stable across host-name changes. */
+export function writerId(stateDir: string): string {
+  return createHash("sha256").update(`${machineId()}\0${resolve(stateDir)}`).digest("hex").slice(0, 16);
 }
 
 function readClaimState(root: string): ClaimState {
@@ -301,8 +392,7 @@ function replaceClaim(root: string, stateDir: string, now: Date): void {
 
 /** Is a legacy-layout writer (lock inside the archive) running? Never creates the file. */
 function legacyLockHeld(root: string): boolean {
-  if (!existsSync(lockDbPath(root))) return false;
-  return probeLock(root).held;
+  return probeFile(lockDbPath(root)); // the in-archive lock only (we hold the per-archive one)
 }
 
 /**
