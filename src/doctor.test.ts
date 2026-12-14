@@ -34,6 +34,7 @@ function env(over: Partial<DoctorEnv> = {}, cfgOver: Partial<PipelineConfig> = {
     writerId: () => "me",
     statePathErrors: (root, stateDir, home) => statePathErrors(root, stateDir, home),
     stateEntryErrors: () => [],
+    archiveEntryErrors: () => [],
     binding: () => "none",
     ...over,
   };

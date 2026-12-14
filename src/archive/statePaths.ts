@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ensureDirDurable, fsyncDir, writeFileAtomic } from "./fsx.js";
 import { defaultStateDir } from "./layout.js";
+import { StateDirError } from "./errors.js";
 
 /**
  * Where local state may live, checked on REAL paths (PRD FR14a, NFR2, D9).
@@ -15,15 +16,7 @@ import { defaultStateDir } from "./layout.js";
  * is inside, not outside.
  */
 
-export class StateDirError extends Error {
-  /** True when the refusal is because another writer claims the archive (CLI exit 3, "busy"). */
-  readonly claimed: boolean;
-  constructor(message: string, opts: { claimed?: boolean } = {}) {
-    super(message);
-    this.name = "StateDirError";
-    this.claimed = !!opts.claimed;
-  }
-}
+export { StateDirError };
 
 /** Test seams shared by the lock and the path checks (never set in production). */
 export const TEST_HOOKS: {
@@ -92,10 +85,24 @@ export const MANAGED_STATE_ENTRIES = [
   ...["ledger.sqlite", "lock.sqlite"].flatMap((f) => [f, `${f}-wal`, `${f}-shm`, `${f}-journal`]),
   "lock",
   "archive.json",
+  "archive.json.tmp",
   "reports",
   "gate",
   "gate/g3b.json",
 ] as const;
+
+/**
+ * The archive's own state files (`<root>/.plaudport/`), and their atomic-write
+ * temp names: none may be a symlink, or a write could land in its target
+ * (Codex review of 5beab9e, F1).
+ */
+export const ARCHIVE_STATE_ENTRIES = ["writer.json", "writer.json.tmp", "discovery.json", "discovery.json.tmp"] as const;
+
+export function archiveEntryErrors(root: string): string[] {
+  return ARCHIVE_STATE_ENTRIES.filter((rel) => lstatSync(join(root, ".plaudport", rel), { throwIfNoEntry: false })?.isSymbolicLink()).map(
+    (rel) => `archive entry .plaudport/${rel} is a symlink; PlaudPort's archive state files must be real files`,
+  );
+}
 
 /** Problems with the entries inside a state dir (either layout); empty when safe. */
 export function stateEntryErrors(archiveRoot: string, stateDir: string, home: string = homedir()): string[] {
@@ -208,6 +215,8 @@ export function checkBinding(root: string, stateDir: string, opts: { create: boo
  * review of dbf528c, F4).
  */
 export function assertStateFor(root: string, stateDir: string = defaultStateDir(root), home: string = TEST_HOOKS.home ?? homedir()): void {
+  const archErrs = archiveEntryErrors(root);
+  if (archErrs.length) throw new StateDirError(archErrs.join("; "));
   if (!isSplit(root, stateDir)) {
     if (existsSync(join(root, ".plaudport", "writer.json"))) {
       throw new StateDirError(

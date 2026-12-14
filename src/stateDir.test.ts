@@ -8,7 +8,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { absDir, archiveStateDir, AUDIO, ledgerPath } from "./archive/layout.js";
 import { ArchiveClaimedError, ArchiveLock, claimArchive, ensureMachineId, inspectClaim, machineIdPath, probeLock, readClaim, TEST_HOOKS, writerId } from "./archive/lock.js";
-import { StateDirError } from "./archive/statePaths.js";
+import { checkBinding, StateDirError } from "./archive/statePaths.js";
+import { commitManifest, readRecording } from "./archive/revision.js";
 import { defaultDoctorEnv, runDoctor } from "./doctor.js";
 import { parsePullArgs } from "./pullCli.js";
 import { parsePipelineSettings, type PipelineConfig } from "./config.js";
@@ -893,4 +894,84 @@ test("[main + split] with PLAUDPORT_STATE_DIR set, pull records firstSeenBy and 
   assert.equal(r.lag!.ordinaryFirstSeenHours.max, 71, "start 2026-11-02T15:00Z, first seen 2026-11-05T14:00Z");
   assert.equal(r.lag!.impliedOverlapDays, 6, "2 × 71 h = 5.9 days, rounded up");
   assert.deepEqual(walk(s.root).filter((f) => STATE_FILE.test(f)), [], "nothing local in the synced archive");
+});
+
+// --- Codex review of 5beab9e: symlinked atomic-write temp files --------------------
+
+test("[codex 5beab9e F1] (a) a symlinked archive.json.tmp (live or dangling) into the synced archive: the first acquire fails closed, the target is byte-for-byte unchanged, doctor fails", () => {
+  for (const kind of ["live", "dangling"] as const) {
+    const s = setup();
+    const target = join(s.root, ".plaudport", "victim.json");
+    mkdirSync(join(s.root, ".plaudport"), { recursive: true });
+    const known = Buffer.from('{"known":"bytes"}\n');
+    if (kind === "live") writeFileSync(target, known);
+    mkdirSync(s.stateDir, { recursive: true });
+    symlinkSync(target, join(s.stateDir, "archive.json.tmp"));
+    assert.throws(() => ArchiveLock.tryAcquire(s.root, T, s.stateDir), StateDirError, kind);
+    // Defence in depth: even called directly, the atomic write never follows the link.
+    assert.throws(() => checkBinding(s.root, s.stateDir, { create: true }), StateDirError, kind);
+    if (kind === "live") assert.deepEqual(readFileSync(target), known, "target unchanged, byte for byte");
+    else assert.equal(existsSync(target), false, "dangling target not created");
+    assert.equal(existsSync(join(s.stateDir, "archive.json")), false, "no archive.json");
+    const d = runDoctor({ ...defaultDoctorEnv(s.cfg, () => true), home: s.home });
+    assert.equal(d.checks.find((c) => c.name === "Local state")?.status, "fail", kind);
+  }
+});
+
+test("[codex 5beab9e F1] (b) a symlinked writer.json.tmp or writer.json: claim replacement fails closed, the target is unchanged, locks are released and a retry succeeds", async () => {
+  for (const entry of ["writer.json.tmp", "writer.json"] as const) {
+    const s = setup();
+    await s.pull({ since: "2026-11-01" }, T); // claims the archive for s.stateDir
+    const outside = join(s.home, "Documents", "victim.json");
+    mkdirSync(join(s.home, "Documents"), { recursive: true });
+    const known = Buffer.from('{"known":"bytes"}\n');
+    writeFileSync(outside, known);
+    const link = join(archiveStateDir(s.root), entry);
+    const saved = entry === "writer.json" ? readFileSync(link) : null;
+    rmSync(link, { force: true });
+    symlinkSync(outside, link);
+    const stateB = join(s.home, "state-b");
+    assert.throws(() => claimArchive(s.root, stateB, T), StateDirError, entry);
+    assert.deepEqual(readFileSync(outside), known, `${entry}: target unchanged, byte for byte`);
+    const d = runDoctor({ ...defaultDoctorEnv(s.cfg, () => true), home: s.home });
+    assert.equal(d.checks.find((c) => c.name === "Local state")?.status, "fail", entry);
+    // Locks were released: after removing the link, the transfer succeeds in this process.
+    rmSync(link);
+    if (saved) writeFileSync(link, saved);
+    const moved = claimArchive(s.root, stateB, T);
+    assert.notEqual(moved, "busy", `${entry}: retry succeeds`);
+    assert.deepEqual(readFileSync(outside), known);
+  }
+});
+
+test("[codex 5beab9e F1] (c) leftover REGULAR temp files (crash debris) are still replaced atomically", async () => {
+  const s = setup();
+  // archive.json.tmp in the state dir, before the first acquire binds it
+  mkdirSync(s.stateDir, { recursive: true });
+  writeFileSync(join(s.stateDir, "archive.json.tmp"), "half-written");
+  await s.pull({ since: "2026-11-01" }, T);
+  assert.equal(JSON.parse(readFileSync(join(s.stateDir, "archive.json"), "utf8")).schema, 1);
+  assert.equal(existsSync(join(s.stateDir, "archive.json.tmp")), false);
+  // writer.json.tmp before a claim transfer
+  writeFileSync(join(archiveStateDir(s.root), "writer.json.tmp"), "half-written");
+  const moved = claimArchive(s.root, join(s.home, "state-b"), T);
+  assert.ok(moved !== "busy" && moved.claim.writerId);
+  assert.equal(existsSync(join(archiveStateDir(s.root), "writer.json.tmp")), false);
+  // manifest.json.tmp next to a recording's manifest
+  const lock = ArchiveLock.tryAcquire(s.root, T, join(s.home, "state-b"))!;
+  try {
+    const l = new Ledger(ledgerPath(s.root, s.stateDir), { readonly: true });
+    const dir = absDir(s.root, (l.db.prepare("SELECT dir FROM recordings LIMIT 1").get() as { dir: string }).dir);
+    l.close();
+    const rr = readRecording(dir);
+    assert.equal(rr.status, "ok");
+    writeFileSync(join(dir, "manifest.json.tmp"), "half-written");
+    const m = (rr as Extract<typeof rr, { status: "ok" }>).manifest;
+    commitManifest(dir, { ...m, lastSeenAt: new Date(T.getTime() + H).toISOString() });
+    assert.equal(existsSync(join(dir, "manifest.json.tmp")), false);
+    const after = readRecording(dir);
+    assert.equal(after.status === "ok" && after.manifest.lastSeenAt, new Date(T.getTime() + H).toISOString());
+  } finally {
+    lock.release();
+  }
 });

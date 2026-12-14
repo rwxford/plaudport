@@ -5,7 +5,7 @@ import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { ensureDirDurable, fsyncDir, writeFileAtomic } from "./fsx.js";
 import { archiveStateDir, defaultStateDir, lockDbPath, lockInfoPath } from "./layout.js";
-import { assertStatePaths, checkBinding, isSplit, maybeSynced, resolveReal, stateEntryErrors, StateDirError, TEST_HOOKS } from "./statePaths.js";
+import { archiveEntryErrors, assertStatePaths, checkBinding, isSplit, maybeSynced, resolveReal, stateEntryErrors, StateDirError, TEST_HOOKS } from "./statePaths.js";
 
 export { isSplit };
 
@@ -118,6 +118,12 @@ export class ArchiveLock {
       throw new StateDirError(
         "this archive is in a folder that may be synced (iCloud Drive, Documents or Desktop); set PLAUDPORT_STATE_DIR to an unsynced local folder so the ledger, lock and reports stay out of it",
       );
+    }
+    // The archive's own state files (claim, discovery) and their temp names
+    // must not be symlinks, in either layout — refused before any lock is taken.
+    {
+      const errs = archiveEntryErrors(root);
+      if (errs.length) throw new StateDirError(errs.join("; "));
     }
     // Legacy layout: the files inside <archive>/.plaudport must be real files
     // too (no symlink escaping into a synced folder) — Codex review of b0c6605.

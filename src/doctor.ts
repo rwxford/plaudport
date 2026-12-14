@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import type { PipelineConfig } from "./config.js";
 import { describeGap, readTokenExpiry } from "./jwt.js";
 import { inspectClaim, probeArchiveLock, probeLock, writerId, type LockInfo, type WriterClaim } from "./archive/lock.js";
-import { maybeSynced, readBinding, resolveReal, stateEntryErrors, statePathErrors } from "./archive/statePaths.js";
+import { archiveEntryErrors, maybeSynced, readBinding, resolveReal, stateEntryErrors, statePathErrors } from "./archive/statePaths.js";
 
 export { maybeSynced };
 import { installedVersion, resolveEntry } from "./sources/plaudMcp.js";
@@ -43,6 +43,8 @@ export interface DoctorEnv {
   statePathErrors: (root: string, stateDir: string, home: string) => string[];
   /** Problems with the ledger/lock/reports/gate entries inside a state dir (either layout). */
   stateEntryErrors: (root: string, stateDir: string, home: string) => string[];
+  /** Symlinked archive state files (writer.json, discovery.json and their .tmp names). */
+  archiveEntryErrors: (root: string) => string[];
   /** Which archive the state dir serves: matches, other, unreadable, or none yet. */
   binding: (root: string, stateDir: string) => "matches" | "other" | "unreadable" | "none";
 }
@@ -75,6 +77,7 @@ export function defaultDoctorEnv(cfg: PipelineConfig, nativeSqliteOk: () => bool
     writerId: (stateDir) => writerId(stateDir),
     statePathErrors: (root, stateDir, home) => statePathErrors(root, stateDir, home),
     stateEntryErrors: (root, stateDir, home) => stateEntryErrors(root, stateDir, home),
+    archiveEntryErrors: (root) => archiveEntryErrors(root),
     binding: (root, stateDir) => {
       const b = readBinding(stateDir);
       if (b === null) return "none";
@@ -163,7 +166,7 @@ export function runDoctor(env: DoctorEnv): { checks: Check[]; ok: boolean } {
   const claim = env.readClaim(root);
   let stateUnsafe = false; // then doctor must not open any lock file in the state dir either
   if (cfg.splitState) {
-    const errs = env.statePathErrors(root, cfg.stateDir, env.home);
+    const errs = [...env.archiveEntryErrors(root), ...env.statePathErrors(root, cfg.stateDir, env.home)];
     stateUnsafe = errs.length > 0;
     const bound = env.binding(root, cfg.stateDir);
     if (errs.length) add("Local state", "fail", `${cfg.stateDir}: ${errs.join("; ")}`);
@@ -180,7 +183,7 @@ export function runDoctor(env: DoctorEnv): { checks: Check[]; ok: boolean } {
         `claimed by another writer (host ${claim.host}, since ${claim.claimedAt}); only one writer may use the archive. If it is retired, run \`plaudport doctor --claim-archive\``,
       );
   } else {
-    const entryErrs = maybeSynced(root, env.home) ? [] : env.stateEntryErrors(root, cfg.stateDir, env.home);
+    const entryErrs = [...env.archiveEntryErrors(root), ...(maybeSynced(root, env.home) ? [] : env.stateEntryErrors(root, cfg.stateDir, env.home))];
     stateUnsafe = entryErrs.length > 0;
     if (entryErrs.length) {
       add("Local state", "fail", `${join(root, ".plaudport")}: ${entryErrs.join("; ")}`);

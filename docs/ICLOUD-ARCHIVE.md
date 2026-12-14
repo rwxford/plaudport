@@ -48,7 +48,11 @@ local but is a symlink into Documents or into the archive is refused too, and
 so is a directory inside the archive with an unusual name such as `..state`.
 The files PlaudPort keeps **inside** the state dir are checked too:
 `ledger.sqlite`, `lock.sqlite` (each with `-wal`, `-shm` and `-journal`),
-`lock`, `archive.json`, `reports/`, `gate/` and `gate/g3b.json`. None may be
+`lock`, `archive.json` (and its temp file `archive.json.tmp`), `reports/`, `gate/`
+and `gate/g3b.json`. In the archive, `.plaudport/writer.json`, `discovery.json`
+and their `.tmp` names may not be symlinks either. Every atomic write creates its
+temp file with `O_EXCL` and never follows a symlink, and it refuses a symlink at
+the destination. None may be
 a symlink, live or dangling, and each must resolve inside the state dir,
 outside the archive and outside a synced folder. Every command checks them
 before it opens or writes anything, `doctor` reports a failure, and run

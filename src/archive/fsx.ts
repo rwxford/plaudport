@@ -1,4 +1,5 @@
-import { closeSync, existsSync, statSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, lstatSync, statSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
+import { StateDirError } from "./errors.js";
 import { dirname, resolve } from "node:path";
 
 /**
@@ -38,7 +39,8 @@ function emit(op: FsOp): void {
 
 export function fsyncFile(path: string): void {
   emit({ op: "fsyncFile", path });
-  const fd = openSync(path, "r+");
+  // O_NOFOLLOW: a symlink swapped in after the write is never opened (Codex review of 5beab9e).
+  const fd = openSync(path, constants.O_RDWR | constants.O_NOFOLLOW);
   try {
     fsyncSync(fd);
   } finally {
@@ -69,9 +71,24 @@ export function renameDurable(from: string, to: string): void {
   renameSync(from, to);
 }
 
+/**
+ * Create `path` with `data`, never following a symlink (Codex review of
+ * 5beab9e, F1): a symlink at `path` is refused; a stale REGULAR file (crash
+ * debris such as a leftover `*.tmp`) is removed first; the file is then
+ * created with O_CREAT|O_EXCL, so a symlink planted in between makes the
+ * create fail (EEXIST) instead of writing through it.
+ */
 export function writeRaw(path: string, data: string | Buffer): void {
   emit({ op: "write", path });
-  writeFileSync(path, data, { mode: 0o600 });
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (st?.isSymbolicLink()) throw new StateDirError(`${path} is a symlink; refusing to write through it`);
+  if (st) unlinkSync(path); // a regular leftover: replaced, as before
+  const fd = openSync(path, "wx", 0o600);
+  try {
+    writeSync(fd, typeof data === "string" ? Buffer.from(data) : data);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function mkdirOne(path: string): void {
@@ -84,6 +101,9 @@ export function mkdirOne(path: string): void {
  * Does NOT fsync the directory; callers decide when the rename must be durable.
  */
 export function writeFileAtomic(path: string, data: string | Buffer): void {
+  // Fail closed on a symlink at the destination too, rather than silently
+  // replacing the link (the temp file itself is created by writeRaw, no-follow).
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new StateDirError(`${path} is a symlink; refusing to replace it`);
   const tmp = `${path}.tmp`;
   writeRaw(tmp, data);
   fsyncFile(tmp);
