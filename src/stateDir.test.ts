@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { createHash } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -9,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { absDir, archiveStateDir, AUDIO, ledgerPath } from "./archive/layout.js";
 import { ArchiveClaimedError, ArchiveLock, claimArchive, ensureMachineId, inspectClaim, machineIdPath, probeLock, readClaim, TEST_HOOKS, writerId } from "./archive/lock.js";
 import { checkBinding, StateDirError } from "./archive/statePaths.js";
-import { commitManifest, readRecording } from "./archive/revision.js";
+import { commitManifest, initializeRecording as initRec, readRecording } from "./archive/revision.js";
 import { defaultDoctorEnv, runDoctor } from "./doctor.js";
 import { parsePullArgs } from "./pullCli.js";
 import { parsePipelineSettings, type PipelineConfig } from "./config.js";
@@ -20,7 +22,7 @@ import { readDiscoveryState, writeDiscoveryState } from "./pull/discoveryState.j
 import { EXIT, runPull, type PullOptions } from "./pull/pull.js";
 import { buildReport } from "./report.js";
 import { FakePlaud, fakeRecording } from "./testing/fakePlaud.js";
-import { tempRoot } from "./testing/fixtures.js";
+import { initInput, tempRoot } from "./testing/fixtures.js";
 
 // Split layout (PLAUDPORT_STATE_DIR): an archive in a synced folder (iCloud
 // Drive) with the SQLite ledger, writer lock, run reports and gate scratch in a
@@ -974,4 +976,96 @@ test("[codex 5beab9e F1] (c) leftover REGULAR temp files (crash debris) are stil
   } finally {
     lock.release();
   }
+});
+
+// --- Codex review of d1b6731: short writes ----------------------------------------
+
+/**
+ * Run `fn` with `fs.writeSync` replaced (ESM named imports see it via
+ * syncBuiltinESMExports). `behavior` gets each call normalised to
+ * (fd, buffer, offset, length) and the real writeSync. Always restored.
+ */
+function withWriteSync<T>(
+  behavior: (fd: number, buf: Buffer, off: number, len: number, real: typeof fs.writeSync) => number,
+  fn: () => T,
+): T {
+  const real = fs.writeSync;
+  fs.writeSync = ((fd: number, a: Buffer | string, b?: number, c?: number) => {
+    const buf = typeof a === "string" ? Buffer.from(a) : a;
+    const off = typeof a !== "string" && typeof b === "number" ? b : 0;
+    const len = typeof a !== "string" && typeof c === "number" ? c : buf.length - off;
+    return behavior(fd, buf, off, len, real);
+  }) as typeof fs.writeSync;
+  syncBuiltinESMExports();
+  try {
+    return fn();
+  } finally {
+    fs.writeSync = real;
+    syncBuiltinESMExports();
+  }
+}
+
+/**
+ * For writes whose payload matches `only` (default: every write): the first
+ * writes at most 3 bytes, every later one fails with ENOSPC. Other writes pass.
+ */
+const shortThenEnospc = (only: (payload: string) => boolean = () => true) => {
+  let calls = 0;
+  return (fd: number, buf: Buffer, off: number, len: number, real: typeof fs.writeSync) => {
+    if (!only(buf.toString("utf8"))) return real(fd, buf, off, len);
+    if (calls++ === 0) return real(fd, buf, off, Math.min(len, 3));
+    throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+  };
+};
+
+function recordingFixture() {
+  const root = tempRoot("archive");
+  const inp = initInput(1, T, "2026-11-04T09:00:00.000Z");
+  const m = initRec(root, inp);
+  const dir = absDir(root, inp.rel);
+  return { root, dir, m, manifestPath: join(dir, "manifest.json") };
+}
+
+test("[codex d1b6731 F1] (a) a short write then ENOSPC during commitManifest throws and leaves the previous manifest byte-for-byte intact", () => {
+  const { dir, m, manifestPath } = recordingFixture();
+  const before = readFileSync(manifestPath);
+  assert.throws(
+    () => withWriteSync(shortThenEnospc(), () => commitManifest(dir, { ...m, lastSeenAt: new Date(T.getTime() + H).toISOString() })),
+    (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOSPC",
+  );
+  assert.deepEqual(readFileSync(manifestPath), before, "manifest.json unchanged, byte for byte");
+  assert.equal(readRecording(dir).status, "ok", "and it still verifies");
+  assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith(".tmp")), [], "no partial temp file left");
+});
+
+test("[codex d1b6731 F1] (b) a short write then ENOSPC while creating the first claim or the machine id links nothing into place", () => {
+  // First claim (createClaimExclusive)
+  const s = setup();
+  const isClaim = (payload: string) => payload.includes('"writerId"');
+  assert.throws(() => withWriteSync(shortThenEnospc(isClaim), () => ArchiveLock.tryAcquire(s.root, T, s.stateDir)), (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOSPC");
+  assert.equal(existsSync(join(archiveStateDir(s.root), "writer.json")), false, "no truncated claim");
+  assert.deepEqual(readdirSync(archiveStateDir(s.root)).filter((n) => n.endsWith(".tmp")), []);
+  const ok = ArchiveLock.tryAcquire(s.root, T, s.stateDir); // locks were released; a retry works
+  assert.ok(ok);
+  ok!.release();
+  assert.equal(inspectClaim(s.root) !== null && inspectClaim(s.root) !== "unreadable", true);
+
+  // Machine id (ensureMachineId)
+  const dir = mkdtempSync(join(tmpdir(), "pp-mid-"));
+  const p = join(dir, "machine-id");
+  assert.throws(() => withWriteSync(shortThenEnospc(), () => ensureMachineId(p)), (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOSPC");
+  assert.equal(existsSync(p), false, "no truncated machine id");
+  assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith(".tmp")), []);
+  assert.match(ensureMachineId(p), /^[0-9a-f]{32}$/, "the next call succeeds");
+});
+
+test("[codex d1b6731 F1] (c) short writes that make progress (7 bytes per call) are completed: the manifest is written in full", () => {
+  const { dir, m, manifestPath } = recordingFixture();
+  const next = { ...m, lastSeenAt: new Date(T.getTime() + 2 * H).toISOString() };
+  let calls = 0;
+  withWriteSync((fd, buf, off, len, real) => (calls++, real(fd, buf, off, Math.min(len, 7))), () => commitManifest(dir, next));
+  assert.ok(calls > 3, "the write really was split");
+  assert.equal(readFileSync(manifestPath, "utf8"), JSON.stringify(next, null, 2) + "\n", "full payload, byte for byte");
+  const rr = readRecording(dir);
+  assert.equal(rr.status === "ok" && rr.manifest.lastSeenAt, next.lastSeenAt);
 });

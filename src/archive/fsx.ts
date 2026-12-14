@@ -83,11 +83,47 @@ export function writeRaw(path: string, data: string | Buffer): void {
   const st = lstatSync(path, { throwIfNoEntry: false });
   if (st?.isSymbolicLink()) throw new StateDirError(`${path} is a symlink; refusing to write through it`);
   if (st) unlinkSync(path); // a regular leftover: replaced, as before
-  const fd = openSync(path, "wx", 0o600);
+  writeExclusive(path, data, 0o600);
+}
+
+/**
+ * Write every byte of `data` to `fd`. `writeSync` may write fewer bytes than
+ * asked (a short write); a single call that ignored its return value once let
+ * a 3-byte `{"n` replace a valid manifest (Codex review of d1b6731, F1).
+ * Loops until done; a call that writes nothing, or throws (e.g. ENOSPC),
+ * stops the write.
+ */
+export function writeAll(fd: number, data: string | Buffer): void {
+  const buf = typeof data === "string" ? Buffer.from(data) : data;
+  for (let off = 0; off < buf.length; ) {
+    const n = writeSync(fd, buf, off, buf.length - off);
+    if (n <= 0) throw Object.assign(new Error("short write: no progress"), { code: "EIO" });
+    off += n;
+  }
+}
+
+/**
+ * Create `path` exclusively (O_CREAT|O_EXCL: never follows a symlink) and
+ * write all of `data`, optionally fsyncing before close. On ANY failure the
+ * partial file is removed and the error rethrown, so nothing incomplete is
+ * left for a later rename or link to publish.
+ */
+export function writeExclusive(path: string, data: string | Buffer, mode: number, opts: { fsync?: boolean } = {}): void {
+  const fd = openSync(path, "wx", mode);
+  let ok = false;
   try {
-    writeSync(fd, typeof data === "string" ? Buffer.from(data) : data);
+    writeAll(fd, data);
+    if (opts.fsync) fsyncSync(fd);
+    ok = true;
   } finally {
     closeSync(fd);
+    if (!ok) {
+      try {
+        unlinkSync(path);
+      } catch {
+        /* already gone */
+      }
+    }
   }
 }
 

@@ -1,10 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PipelineConfig } from "../config.js";
 import { AUDIO, absDir, ledgerPath, META, recordingRelDir, reportsDir } from "../archive/layout.js";
-import { ensureDirDurable } from "../archive/fsx.js";
+import { ensureDirDurable, writeExclusive } from "../archive/fsx.js";
 import { ArchiveClaimedError, ArchiveLock } from "../archive/lock.js";
 import { assertStateFor, isSplit, isWithin, maybeSynced, StateDirError, TEST_HOOKS } from "../archive/statePaths.js";
 import { ARTIFACT_FILE, ARTIFACTS, parseManifest, type Artifact, type FirstSeenBy, type Manifest } from "../archive/manifest.js";
@@ -1036,12 +1036,7 @@ function writeReport(root: string, stateDir: string, report: PullReport): string
       return null;
     }
     const p = join(dir, `${report.run.id}.json`);
-    const fd = openSync(p, "wx", 0o600); // never follows a symlink at the file itself
-    try {
-      writeSync(fd, JSON.stringify(report, null, 2) + "\n");
-    } finally {
-      closeSync(fd);
-    }
+    writeExclusive(p, JSON.stringify(report, null, 2) + "\n", 0o600); // no symlink followed; no truncated report left
     return p;
   } catch {
     return null;

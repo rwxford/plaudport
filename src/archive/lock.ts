@@ -1,9 +1,9 @@
 import Database from "better-sqlite3";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { ensureDirDurable, fsyncDir, writeFileAtomic } from "./fsx.js";
+import { ensureDirDurable, fsyncDir, writeExclusive, writeFileAtomic } from "./fsx.js";
 import { archiveStateDir, defaultStateDir, lockDbPath, lockInfoPath } from "./layout.js";
 import { archiveEntryErrors, assertStatePaths, checkBinding, isSplit, maybeSynced, resolveReal, stateEntryErrors, StateDirError, TEST_HOOKS } from "./statePaths.js";
 
@@ -257,12 +257,7 @@ export function probeArchiveLock(root: string): boolean {
 export function writeNoFollow(path: string, data: string): void {
   if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new StateDirError(`${path} is a symlink; refusing to write through it`);
   rmSync(path, { force: true });
-  const fd = openSync(path, "wx", 0o600); // O_CREAT|O_EXCL: never follows a symlink planted meanwhile
-  try {
-    writeSync(fd, data);
-  } finally {
-    closeSync(fd);
-  }
+  writeExclusive(path, data, 0o600); // O_CREAT|O_EXCL, every byte, partial file removed on failure
 }
 
 /** Is an existing lock file held by someone? Never creates it, never opens through a symlink. */
@@ -391,13 +386,7 @@ export function ensureMachineId(p: string): string {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(100, MACHINE_ID_STALE_MS - age));
     }
     const tmp = `${p}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-    const fd = openSync(tmp, "wx", 0o600);
-    try {
-      writeSync(fd, randomBytes(16).toString("hex") + "\n");
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
+    writeExclusive(tmp, randomBytes(16).toString("hex") + "\n", 0o600, { fsync: true }); // a failed write leaves no temp file
     try {
       TEST_HOOKS.beforeMachineIdPublish?.();
       linkSync(tmp, p); // atomic; never replaces an existing id
@@ -467,13 +456,7 @@ function claimJson(stateDir: string, now: Date): string {
 function createClaimExclusive(root: string, stateDir: string, now: Date): boolean {
   ensureDirDurable(archiveStateDir(root));
   const tmp = `${claimPath(root)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  const fd = openSync(tmp, "wx", 0o644);
-  try {
-    writeSync(fd, claimJson(stateDir, now));
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
+  writeExclusive(tmp, claimJson(stateDir, now), 0o644, { fsync: true }); // never links a truncated claim
   try {
     linkSync(tmp, claimPath(root)); // atomic; fails if a claim exists
     fsyncDir(archiveStateDir(root));

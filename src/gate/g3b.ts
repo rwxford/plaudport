@@ -1,9 +1,10 @@
-import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultStateDir, gateDir, ledgerPath } from "../archive/layout.js";
 import { inspectClaim } from "../archive/lock.js";
 import { assertStateFor, isSplit, isWithin, maybeSynced, StateDirError } from "../archive/statePaths.js";
+import { writeExclusive } from "../archive/fsx.js";
 import { Ledger } from "../ledger/db.js";
 import { DownloadError, downloadToPart } from "../pull/download.js";
 import type { RecordingSource } from "../sources/types.js";
@@ -65,12 +66,7 @@ export function assertGateScratch(root: string, stateDir: string, home: string =
 /** Write the kept URL without following a symlink at the final path. */
 function writeKept(path: string, data: string): void {
   rmSync(path, { force: true }); // removes a regular file or a dangling/real symlink itself, never its target
-  const fd = openSync(path, "wx", 0o600); // O_CREAT|O_EXCL: fails rather than follow a symlink planted meanwhile
-  try {
-    writeSync(fd, data);
-  } finally {
-    closeSync(fd);
-  }
+  writeExclusive(path, data, 0o600); // O_CREAT|O_EXCL; every byte; a partial file is removed
 }
 
 export async function g3bStart(
