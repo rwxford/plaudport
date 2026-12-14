@@ -465,14 +465,16 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
   }
   // Split layout: the state dir must be safe (resolved paths) and serve THIS
   // archive, before any command reads or writes it (Codex review of 03102c6, F2/F3).
+  // Before ANY ledger or lock is opened, including --dry-run and
+  // --compare-only (Codex review of dbf528c, F4).
   try {
     assertStateFor(root, cfg.stateDir);
   } catch (e) {
     if (!(e instanceof StateDirError)) throw e;
-    report.outcome = "error";
-    report.note = e.message;
-    log(e.message);
-    return { exitCode: EXIT.error, report };
+    report.outcome = e.claimed ? "busy" : "error";
+    report.note = e.claimed ? `archive claimed by another writer: ${e.message}` : e.message;
+    log(report.note);
+    return { exitCode: e.claimed ? EXIT.busy : EXIT.error, report };
   }
   if (opts.reconcile && opts.compareOnly) return runCompare(opts, deps, report, now, log);
   const defectIds: string[] = [];

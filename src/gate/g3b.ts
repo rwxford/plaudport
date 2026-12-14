@@ -59,7 +59,7 @@ export function assertGateScratch(root: string, stateDir: string, home: string =
   const bad = !isWithin(stateDir, g) || (isSplit(root, stateDir) && isWithin(root, g)) || maybeSynced(g, home);
   if (bad) throw new StateDirError("the gate's scratch folder resolves outside the local state dir (e.g. a symlink); refusing to store a signed URL there");
   const k = keptPath(root, stateDir);
-  if (existsSync(k) && lstatSync(k).isSymbolicLink()) throw new StateDirError("the gate's kept-URL file is a symlink; refusing to write through it");
+  if (lstatSync(k, { throwIfNoEntry: false })?.isSymbolicLink()) throw new StateDirError("the gate's kept-URL file is a symlink; refusing to write through it");
 }
 
 /** Write the kept URL without following a symlink at the final path. */

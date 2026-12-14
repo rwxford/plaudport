@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
@@ -110,7 +110,11 @@ test("split layout: pull, compare-only, report, index rebuild and the gate creat
   assert.equal((await s.pull({ dryRun: true }, new Date(T.getTime() + 3 * H))).exitCode, EXIT.ok);
   const rep = await buildReport(s.root, { retryReportAfter: 3, overlapDays: 14, textTimeoutDays: 7, lag: true, stateDir: s.stateDir });
   assert.equal(rep?.recordings, 3);
-  assert.equal(await buildReport(s.root, { retryReportAfter: 3, overlapDays: 14, textTimeoutDays: 7 }), null, "no ledger in the archive");
+  await assert.rejects(
+    () => buildReport(s.root, { retryReportAfter: 3, overlapDays: 14, textTimeoutDays: 7 }),
+    StateDirError,
+    "without PLAUDPORT_STATE_DIR a claimed archive is refused before any ledger is opened",
+  );
   const lock = ArchiveLock.tryAcquire(s.root, T, s.stateDir)!;
   const l = new Ledger(ledgerPath(s.root, s.stateDir));
   rebuildIndex(s.root, l, lock);
@@ -505,7 +509,7 @@ test("[pilot P4] a run without PLAUDPORT_STATE_DIR on an archive that may be syn
   assert.deepEqual(walk(root).filter((f) => STATE_FILE.test(f)), []);
 });
 
-// --- Codex review of 415e9c6 ------------------------------------------------------
+// --- Codex reviews of 415e9c6 and dbf528c (same F1–F3; F4 new at dbf528c) -------------
 
 /** A child process whose stdout lines can be awaited one by one. */
 function lines(args: string[]) {
@@ -529,33 +533,38 @@ function lines(args: string[]) {
   return { proc, next, exited };
 }
 
-test("[codex 415e9c6 F1] a writer holding only the original in-archive lock (e.g. `main`): first claim and claim transfer report busy and leave writer.json untouched", async () => {
+test("[codex dbf528c F1] a writer holding only the original in-archive lock (e.g. `main`): busy first claims and transfers change neither writer.json nor archive.json", async () => {
   const s = setup();
   mkdirSync(archiveStateDir(s.root), { recursive: true });
   const legacyDb = join(archiveStateDir(s.root), "lock.sqlite");
   const claimFile = join(archiveStateDir(s.root), "writer.json");
+  const stateB = join(s.home, "state-b");
+  const binding = (d: string) => join(d, "archive.json");
 
-  // (a) no claim yet: a first split writer must not publish one while busy.
+  // (1) Unclaimed archive: busy, and the claim stays MISSING.
   let h = lines(["hold-raw", legacyDb]);
   try {
     assert.equal(await h.next(), "HELD");
-    assert.equal(ArchiveLock.tryAcquire(s.root, T, s.stateDir), null, "busy");
-    assert.equal(existsSync(claimFile), false, "no claim published by a busy writer");
+    assert.equal(claimArchive(s.root, stateB, T), "busy");
+    assert.equal(ArchiveLock.tryAcquire(s.root, T, s.stateDir), null);
+    assert.equal(existsSync(claimFile), false, "no writer.json published while busy");
+    assert.equal(existsSync(binding(stateB)), false, "no archive.json for the new state dir");
+    assert.equal(existsSync(binding(s.stateDir)), false);
   } finally {
     h.proc.kill("SIGKILL");
     await h.exited;
   }
 
-  // (b) an existing claim: a busy transfer keeps it byte-for-byte.
-  const a = ArchiveLock.tryAcquire(s.root, T, s.stateDir)!;
-  a.release();
+  // (2) Claimed by state A: a busy transfer to B preserves A's writer.json exactly.
+  ArchiveLock.tryAcquire(s.root, T, s.stateDir)!.release();
   const before = readFileSync(claimFile);
   h = lines(["hold-raw", legacyDb]);
   try {
     assert.equal(await h.next(), "HELD");
-    assert.equal(claimArchive(s.root, join(s.home, "state-b"), T), "busy");
+    assert.equal(claimArchive(s.root, stateB, T), "busy");
     assert.deepEqual(readFileSync(claimFile), before, "writer.json unchanged, byte for byte");
-    assert.equal(ArchiveLock.tryAcquire(s.root, T, s.stateDir), null, "the claimant is busy too, claim unchanged");
+    assert.equal(existsSync(binding(stateB)), false, "no archive.json for state B");
+    assert.equal(ArchiveLock.tryAcquire(s.root, T, s.stateDir), null, "the claimant is busy too");
     assert.deepEqual(readFileSync(claimFile), before);
   } finally {
     h.proc.kill("SIGKILL");
@@ -563,7 +572,7 @@ test("[codex 415e9c6 F1] a writer holding only the original in-archive lock (e.g
   }
 });
 
-test("[codex 415e9c6 F2] a failed state-dir setup (ENOTDIR) releases the per-archive lock; an immediate retry in the same process succeeds", () => {
+test("[codex dbf528c F2] a failed state-dir setup (ENOTDIR) releases the per-archive lock; an immediate retry in the same process succeeds", () => {
   const s = setup();
   const file = join(s.home, "not-a-dir");
   writeFileSync(file, "x");
@@ -571,22 +580,31 @@ test("[codex 415e9c6 F2] a failed state-dir setup (ENOTDIR) releases the per-arc
   const lock = ArchiveLock.tryAcquire(s.root, T, s.stateDir);
   assert.ok(lock, "the per-archive lock was not leaked");
   lock!.release();
+  assert.equal(lock!.held, false, "released cleanly");
+  const again = ArchiveLock.tryAcquire(s.root, T, s.stateDir);
+  assert.ok(again);
+  again!.release();
 });
 
-test("[codex 415e9c6 F3] machine id: published atomically — a paused first initializer exposes no file, both processes get the same id; an interrupted one leaves the next free to succeed", async () => {
+test("[codex dbf528c F3] machine id across processes: a paused first initializer exposes no file, both get the same id; one killed before publication leaves the next free to succeed", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pp-mid-")); // disposable, never the real app-support folder
   const p = join(dir, "machine-id");
   const gate = join(dir, "go");
   const first = lines(["machine-id", p, gate]);
   assert.equal(await first.next(), "PAUSED");
   assert.equal(existsSync(p), false, "nothing visible before publication (no empty file)");
-  const second = lines(["machine-id", p]);
-  const idB = (await second.next()).replace(/^ID /, "");
-  assert.match(idB, /^[0-9a-f]{32}$/);
+  const second = lines(["machine-id", p]); // waits on the initializer lock while the first is paused
+  let secondDone = false;
+  const idBp = second.next().then((l) => ((secondDone = true), l.replace(/^ID /, "")));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(secondDone, false, "the second initializer waits; it never publishes a competing id");
+  assert.equal(existsSync(p), false);
   writeFileSync(gate, "");
   const idA = (await first.next()).replace(/^ID /, "");
-  assert.equal(idA, idB, "the loser reads the winner's id");
-  assert.equal(readFileSync(p, "utf8").trim(), idB);
+  const idB = await idBp;
+  assert.match(idA, /^[0-9a-f]{32}$/);
+  assert.equal(idB, idA, "both processes get the same id");
+  assert.equal(readFileSync(p, "utf8").trim(), idA);
   assert.equal(await first.exited, 0);
   assert.equal(await second.exited, 0);
   assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith(".tmp")), [], "no temp files left");
@@ -602,8 +620,127 @@ test("[codex 415e9c6 F3] machine id: published atomically — a paused first ini
   assert.match(id2, /^[0-9a-f]{32}$/, "the next initialization succeeds");
   assert.equal(ensureMachineId(p2), id2, "and is stable");
 
-  // An empty file (an older version's non-atomic window) is not an id: replaced by a full one.
+  // A STALE empty file (an older version's non-atomic window) is not an id: replaced by a full one.
   const p3 = join(dir, "machine-id-3");
   writeFileSync(p3, "");
+  utimesSync(p3, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
   assert.match(ensureMachineId(p3), /^[0-9a-f]{32}$/);
+});
+
+test("[codex dbf528c F3] machine id in one process via the hook: concurrent first use returns one id with no temp files; a crash before link leaves no file, never 0 bytes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pp-mid-"));
+  const p = join(dir, "machine-id");
+  // (1) Caller 1 pauses after writing its temp file; meanwhile another
+  // publisher (another process, or an older PlaudPort that does not take the
+  // initializer lock) links a complete id into place.
+  const second = "0123456789abcdef0123456789abcdef";
+  TEST_HOOKS.beforeMachineIdPublish = () => {
+    TEST_HOOKS.beforeMachineIdPublish = undefined;
+    assert.equal(existsSync(p), false, "caller 1's id is not visible before link");
+    assert.equal(readdirSync(dir).filter((n) => n.endsWith(".tmp")).length, 1, "only its complete temp file exists");
+    writeFileSync(`${p}.other`, `${second}\n`);
+    linkSync(`${p}.other`, p);
+    rmSync(`${p}.other`);
+  };
+  let first: string;
+  try {
+    first = ensureMachineId(p); // caller 1: link fails EEXIST, reads caller 2's id
+  } finally {
+    TEST_HOOKS.beforeMachineIdPublish = undefined;
+  }
+  assert.match(second, /^[0-9a-f]{32}$/);
+  assert.equal(first, second);
+  assert.equal(readFileSync(p, "utf8"), `${second}\n`);
+  assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith(".tmp")), []);
+
+  // (2) Interrupted before link: nothing at the final path (not even 0 bytes); the next call succeeds.
+  const p2 = join(dir, "machine-id-crash");
+  TEST_HOOKS.beforeMachineIdPublish = () => {
+    TEST_HOOKS.beforeMachineIdPublish = undefined;
+    throw new Error("simulated crash before link");
+  };
+  try {
+    assert.throws(() => ensureMachineId(p2), /simulated crash/);
+  } finally {
+    TEST_HOOKS.beforeMachineIdPublish = undefined;
+  }
+  assert.equal(existsSync(p2), false, "no machine-id file, so never an empty one");
+  const id = ensureMachineId(p2);
+  assert.match(id, /^[0-9a-f]{32}$/);
+  assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith(".tmp")), []);
+});
+
+test("[codex dbf528c F4 / 8c0d5eb F1] without PLAUDPORT_STATE_DIR, report / dry-run / compare-only / doctor never open a ledger or lock inside a maybe-synced or claimed archive (no -wal/-shm recreated)", async () => {
+  const Database = (await import("better-sqlite3")).default;
+  const home = mkdtempSync(join(tmpdir(), "pp-home-"));
+  /** A leftover WAL-mode ledger.sqlite, with its -wal and -shm removed. */
+  const leftoverLedger = (root: string) => {
+    const dir = join(root, ".plaudport");
+    mkdirSync(dir, { recursive: true });
+    const db = new Database(join(dir, "ledger.sqlite"));
+    db.pragma("journal_mode = WAL");
+    db.exec("CREATE TABLE recordings (id TEXT PRIMARY KEY)");
+    db.close();
+    for (const f of ["ledger.sqlite-wal", "ledger.sqlite-shm"]) rmSync(join(dir, f), { force: true });
+    // and a leftover legacy lock, which doctor must not open either
+    const l = new Database(join(dir, "lock.sqlite"));
+    l.close();
+    return dir;
+  };
+  let sourceOpened = 0;
+  const fake = new FakePlaud({ recordings: [fakeRecording(1, "2026-11-02T09:00:00")] });
+  const deps = (c: PipelineConfig) => ({ cfg: c, openSource: () => (sourceOpened++, fake.open()), isAllowedHost: allow, now: () => T, log: () => {} });
+  const check = async (root: string, expectBusy: boolean) => {
+    const dir = leftoverLedger(root);
+    const before = readdirSync(dir).sort();
+    const cfg = cfgFor(root);
+    await assert.rejects(() => buildReport(root, { retryReportAfter: 3, overlapDays: 14, textTimeoutDays: 7 }), StateDirError);
+    await assert.rejects(() => buildReport(root, { retryReportAfter: 3, overlapDays: 14, textTimeoutDays: 7, stateDir: join(root, ".plaudport") }), StateDirError);
+    for (const o of [{ dryRun: true }, { reconcile: true, compareOnly: true }] as PullOptions[]) {
+      const r = await runPull(o, deps(cfg));
+      assert.equal(r.exitCode, expectBusy ? EXIT.busy : EXIT.error, JSON.stringify(o));
+      assert.match(r.report.note ?? "", /PLAUDPORT_STATE_DIR/);
+    }
+    assert.equal(sourceOpened, 0, "Plaud never contacted");
+    const d = runDoctor({ ...defaultDoctorEnv(cfg, () => true), home });
+    assert.ok(d.checks.some((c) => (c.name === "Local state" || c.name === "Archive writer") && c.status === "fail"), "doctor reports the refusal as a failure");
+    assert.equal(d.ok, false);
+    assert.deepEqual(readdirSync(dir).sort(), before, "no -wal, -shm, -journal or other file created in .plaudport/");
+    assert.equal(existsSync(join(dir, "ledger.sqlite-wal")), false);
+    assert.equal(existsSync(join(dir, "ledger.sqlite-shm")), false);
+  };
+  TEST_HOOKS.home = home;
+  try {
+    // (a) legacy archive in a maybe-synced folder
+    await check(join(home, "Documents", "SyncArchive"), false);
+    // (b) an archive outside synced folders, claimed by a split-layout writer
+    const claimed = join(home, "Elsewhere", "Archive");
+    mkdirSync(join(claimed, ".plaudport"), { recursive: true });
+    writeFileSync(join(claimed, ".plaudport", "writer.json"), JSON.stringify({ schema: 1, writerId: "0123456789abcdef", host: "split-writer", claimedAt: "2026-12-13T00:00:00.000Z" }));
+    await check(claimed, true);
+  } finally {
+    TEST_HOOKS.home = undefined;
+  }
+});
+
+test("[codex 8c0d5eb F2] two processes recovering a stale EMPTY machine-id never delete each other's valid id: both get the same one", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pp-mid-"));
+  const p = join(dir, "machine-id");
+  writeFileSync(p, ""); // an older version's interrupted create
+  utimesSync(p, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+  const gate = join(dir, "go");
+  const a = lines(["machine-id-slow-unlink", p, gate]); // pauses about to unlink the empty file
+  assert.equal(await a.next(), "PAUSED");
+  const b = lines(["machine-id", p]);
+  let bLine: string | null = null;
+  const bp = b.next().then((l) => (bLine = l));
+  await new Promise((r) => setTimeout(r, 300));
+  writeFileSync(gate, "");
+  const idA = (await a.next()).replace(/^ID /, "");
+  const idB = (await bp, bLine as unknown as string).replace(/^ID /, "");
+  assert.match(idA, /^[0-9a-f]{32}$/);
+  assert.equal(idB, idA, "one id for both; neither deleted the other's");
+  assert.equal(readFileSync(p, "utf8").trim(), idA, "the published id is the one both returned");
+  assert.equal(await a.exited, 0);
+  assert.equal(await b.exited, 0);
 });

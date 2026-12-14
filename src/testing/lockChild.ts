@@ -10,9 +10,12 @@
  *                                 (e.g. `main`) does with <archive>/.plaudport/lock.sqlite; print HELD
  *   machine-id <path> [gate]      initialize/read the machine id at <path>; with <gate>, print PAUSED
  *                                 just before publication and wait until <gate> exists; print ID <id>
+ *   machine-id-slow-unlink <path> <gate>
+ *                                 same, but pause when about to unlink <path> (recovering an empty id)
  */
 import Database from "better-sqlite3";
-import { existsSync } from "node:fs";
+import fs, { existsSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { ArchiveLock, ensureMachineId, TEST_HOOKS } from "../archive/lock.js";
 import { absDir } from "../archive/layout.js";
 import { cleanupRecording, commitManifest, readRecording, withRevision, writeRevision } from "../archive/revision.js";
@@ -73,6 +76,19 @@ if (mode === "hold") {
       while (!existsSync(gate)) Atomics.wait(cell, 0, 0, 10);
     };
   }
+  process.stdout.write(`ID ${ensureMachineId(root!)}\n`);
+} else if (mode === "machine-id-slow-unlink") {
+  const gate = rel!;
+  const real = fs.unlinkSync;
+  fs.unlinkSync = ((p: fs.PathLike) => {
+    if (String(p) === root) {
+      process.stdout.write("PAUSED\n");
+      const cell = new Int32Array(new SharedArrayBuffer(4));
+      while (!existsSync(gate)) Atomics.wait(cell, 0, 0, 10);
+    }
+    return real(p);
+  }) as typeof fs.unlinkSync;
+  syncBuiltinESMExports();
   process.stdout.write(`ID ${ensureMachineId(root!)}\n`);
 } else {
   process.exit(2);

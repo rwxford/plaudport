@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { PipelineConfig } from "./config.js";
 import { describeGap, readTokenExpiry } from "./jwt.js";
-import { inspectClaim, probeLock, writerId, type LockInfo, type WriterClaim } from "./archive/lock.js";
+import { inspectClaim, probeArchiveLock, probeLock, writerId, type LockInfo, type WriterClaim } from "./archive/lock.js";
 import { maybeSynced, readBinding, resolveReal, statePathErrors } from "./archive/statePaths.js";
 
 export { maybeSynced };
@@ -34,6 +34,8 @@ export interface DoctorEnv {
   readFile: (path: string) => string | null;
   freeBytes: (path: string) => number | null;
   probeLock: (root: string, stateDir: string) => { held: boolean; info: LockInfo | null; leftoverFile: boolean };
+  /** Only the per-archive local lock (never a file inside the archive). */
+  probeArchiveLock: (root: string) => boolean;
   /** The archive's writer claim, "unreadable", or null. */
   readClaim: (root: string) => WriterClaim | "unreadable" | null;
   writerId: (stateDir: string) => string;
@@ -66,6 +68,7 @@ export function defaultDoctorEnv(cfg: PipelineConfig, nativeSqliteOk: () => bool
       }
     },
     probeLock: (root, stateDir) => (existsSync(stateDir) ? probeLock(root, stateDir) : { held: false, info: null, leftoverFile: false }),
+    probeArchiveLock: (root) => probeArchiveLock(root),
     readClaim: (root) => (existsSync(root) ? inspectClaim(root) : null),
     writerId: (stateDir) => writerId(stateDir),
     statePathErrors: (root, stateDir, home) => statePathErrors(root, stateDir, home),
@@ -188,7 +191,11 @@ export function runDoctor(env: DoctorEnv): { checks: Check[]; ok: boolean } {
     }
   }
 
-  const lk = env.probeLock(root, cfg.stateDir);
+  // A legacy setup on a claimed or maybe-synced archive is refused by every
+  // command; doctor must not open the in-archive lock either (no sidecar files
+  // in the synced tree), so it probes only the per-archive local lock.
+  const avoidArchive = !cfg.splitState && (claim !== null || maybeSynced(root, env.home));
+  const lk = avoidArchive ? { held: env.probeArchiveLock(root), info: null, leftoverFile: false } : env.probeLock(root, cfg.stateDir);
   if (lk.held) {
     const who = lk.info ? `pid ${lk.info.pid} on ${lk.info.host}, since ${lk.info.startedAt}` : "another process";
     add("Archive lock", "warn", `held by ${who} — a pull is running (or wedged). It is never force-broken; the OS frees it when that process exits`);

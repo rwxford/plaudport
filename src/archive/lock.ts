@@ -1,11 +1,11 @@
 import Database from "better-sqlite3";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, linkSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { ensureDirDurable, fsyncDir, writeFileAtomic } from "./fsx.js";
 import { archiveStateDir, defaultStateDir, lockDbPath, lockInfoPath } from "./layout.js";
-import { assertStatePaths, checkBinding, isSplit, maybeSynced, resolveReal, StateDirError } from "./statePaths.js";
+import { assertStatePaths, checkBinding, isSplit, maybeSynced, resolveReal, StateDirError, TEST_HOOKS } from "./statePaths.js";
 
 export { isSplit };
 
@@ -232,6 +232,15 @@ export function probeLock(root: string, stateDir: string = defaultStateDir(root)
   return held ? { held: true, info, leftoverFile: false } : { held: false, info, leftoverFile: existsSync(infoPath) };
 }
 
+/**
+ * Only the per-archive local lock — for doctor on a claimed or maybe-synced
+ * legacy setup, where opening `<archive>/.plaudport/lock.sqlite` must not
+ * happen (Codex review of dbf528c, F4).
+ */
+export function probeArchiveLock(root: string): boolean {
+  return probeFile(hostLockPath(root));
+}
+
 /** Is an existing lock file held by someone? Never creates it. */
 function probeFile(path: string): boolean {
   if (!existsSync(path)) return false;
@@ -297,7 +306,7 @@ export class ArchiveClaimedError extends Error {
 const claimPath = (root: string) => join(archiveStateDir(root), "writer.json");
 
 /** Test seam: runs between "no claim yet" and creating the first one. */
-export const TEST_HOOKS: { beforeFirstClaim?: () => void; beforeMachineIdPublish?: () => void; home?: string } = {};
+export { TEST_HOOKS };
 
 /**
  * This Mac's PlaudPort identity: a random id created once in the unsynced
@@ -315,33 +324,47 @@ function machineId(): string {
 }
 
 /**
- * Read this Mac's machine id at `p`, creating it on first use. Publication is
- * atomic (Codex review of 415e9c6, F3): the id is written and fsynced to a
- * unique owner-only temp file in the same folder, then hard-linked into
- * place, so `p` never exists without its full contents and an existing id is
- * never replaced. A concurrent loser (EEXIST) reads the winner's id. A temp
- * left by an initializer interrupted before publication is harmless: the next
- * one publishes its own. An EMPTY file at `p` can only be the window of an
- * older version's non-atomic create; it is not an id, so it is removed and
- * initialization retried.
+ * Read this Mac's machine id at `p`, creating it on first use.
+ *
+ * - Fast path: a valid id is returned without locking.
+ * - Otherwise, all creation and recovery happens under an exclusive lock on
+ *   `<p>.lock` (same unsynced folder), so two processes never both recover:
+ *   before, two that both saw an EMPTY file could each unlink the path and
+ *   one would delete the other's freshly published valid id (Codex review of
+ *   8c0d5eb, F2). Under the lock the file is re-read first.
+ * - Publication is atomic (Codex review of 415e9c6, F3): the id is written
+ *   and fsynced to a unique owner-only temp file, then hard-linked into place,
+ *   never replacing an existing id; `p` never exists without its contents.
+ * - An EMPTY file can only be an older version's non-atomic create, which is
+ *   not an id. It is replaced only once it is older than MACHINE_ID_STALE_MS,
+ *   so an older version still writing it is given time to finish.
  */
+const MACHINE_ID_STALE_MS = 10_000;
+
 export function ensureMachineId(p: string): string {
   const valid = (v: string) => /^[0-9a-f]{32}$/.test(v);
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (existsSync(p)) {
-      const v = readFileSync(p, "utf8").trim();
-      if (valid(v)) return v;
-      if (v === "") {
-        try {
-          unlinkSync(p);
-        } catch {
-          /* someone else removed it */
-        }
-        continue;
+  const read = (): string | null => (existsSync(p) ? readFileSync(p, "utf8").trim() : null);
+  const fast = read();
+  if (fast !== null && valid(fast)) return fast;
+
+  ensureDirDurable(dirname(p));
+  const lockDb = new Database(`${p}.lock`, { timeout: MACHINE_ID_STALE_MS + 5_000 });
+  try {
+    lockDb.exec("BEGIN EXCLUSIVE"); // waits for another initializer; never two at once
+    for (;;) {
+      const v = read();
+      if (v !== null && valid(v)) return v;
+      if (v === null) break; // nothing there: create below
+      if (v !== "") throw new Error(`PlaudPort's machine id (${p}) is damaged; remove it and run \`plaudport doctor --claim-archive\``);
+      // Empty: wait until it is stale (an older version may still be writing it).
+      const age = Date.now() - statSync(p).mtimeMs;
+      if (age >= MACHINE_ID_STALE_MS) {
+        TEST_HOOKS.beforeEmptyIdRecovery?.();
+        unlinkSync(p); // safe: we hold the lock and just saw it empty and stale
+        break;
       }
-      throw new Error(`PlaudPort's machine id (${p}) is damaged; remove it and run \`plaudport doctor --claim-archive\``);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(100, MACHINE_ID_STALE_MS - age));
     }
-    ensureDirDurable(dirname(p));
     const tmp = `${p}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     const fd = openSync(tmp, "wx", 0o600);
     try {
@@ -355,7 +378,7 @@ export function ensureMachineId(p: string): string {
       linkSync(tmp, p); // atomic; never replaces an existing id
       fsyncDir(dirname(p));
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; // lost the race: read the winner's id
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; // an older version published meanwhile
     } finally {
       try {
         unlinkSync(tmp);
@@ -363,8 +386,17 @@ export function ensureMachineId(p: string): string {
         /* ignore */
       }
     }
+    const out = read();
+    if (out === null || !valid(out)) throw new Error(`could not initialize PlaudPort's machine id (${p})`);
+    return out;
+  } finally {
+    try {
+      lockDb.exec("ROLLBACK");
+    } catch {
+      /* not in a transaction */
+    }
+    lockDb.close();
   }
-  throw new Error(`could not initialize PlaudPort's machine id (${p})`);
 }
 
 /** Which writer this is: this Mac's machine id + the absolute state dir. Stable across host-name changes. */

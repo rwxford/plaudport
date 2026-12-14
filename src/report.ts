@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { absDir, AUDIO, ledgerPath } from "./archive/layout.js";
+import { absDir, AUDIO, defaultStateDir, ledgerPath } from "./archive/layout.js";
 import { Ledger } from "./ledger/db.js";
 import { assertStateFor } from "./archive/statePaths.js";
 
@@ -74,7 +74,8 @@ export async function buildReport(
     rand?: () => number;
   },
 ): Promise<Report | null> {
-  if (opts.stateDir) assertStateFor(root, opts.stateDir); // split layout: safe paths, bound to this archive
+  // Before the ledger is opened, in either layout (Codex review of dbf528c, F4).
+  assertStateFor(root, opts.stateDir ?? defaultStateDir(root));
   if (!existsSync(ledgerPath(root, opts.stateDir))) return null;
   const l = new Ledger(ledgerPath(root, opts.stateDir), { readonly: true });
   try {

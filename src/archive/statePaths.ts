@@ -16,11 +16,23 @@ import { defaultStateDir } from "./layout.js";
  */
 
 export class StateDirError extends Error {
-  constructor(message: string) {
+  /** True when the refusal is because another writer claims the archive (CLI exit 3, "busy"). */
+  readonly claimed: boolean;
+  constructor(message: string, opts: { claimed?: boolean } = {}) {
     super(message);
     this.name = "StateDirError";
+    this.claimed = !!opts.claimed;
   }
 }
+
+/** Test seams shared by the lock and the path checks (never set in production). */
+export const TEST_HOOKS: {
+  beforeFirstClaim?: () => void;
+  beforeMachineIdPublish?: () => void;
+  beforeEmptyIdRecovery?: () => void;
+  /** Home dir for the maybe-synced checks. */
+  home?: string;
+} = {};
 
 /** The real path of `p`: its longest existing ancestor resolved through symlinks, plus the rest. */
 export function resolveReal(p: string): string {
@@ -136,8 +148,30 @@ export function checkBinding(root: string, stateDir: string, opts: { create: boo
   }
 }
 
-/** For read-only entry points (report, dry-run, compare-only, gate): paths safe and state dir bound to this archive. */
-export function assertStateFor(root: string, stateDir: string): void {
-  assertStatePaths(root, stateDir);
+/**
+ * Before ANY command opens the ledger or a lock — readers (report, dry-run,
+ * compare-only, gate) as well as writers. Split layout: paths safe and the
+ * state dir bound to this archive. Legacy layout (state inside the archive):
+ * refused when the archive is claimed by a split-layout writer (its old
+ * in-archive ledger is stale) or may be synced — even a read-only open of a
+ * WAL ledger recreates `-wal`/`-shm` next to it, in the synced tree (Codex
+ * review of dbf528c, F4).
+ */
+export function assertStateFor(root: string, stateDir: string = defaultStateDir(root), home: string = TEST_HOOKS.home ?? homedir()): void {
+  if (!isSplit(root, stateDir)) {
+    if (existsSync(join(root, ".plaudport", "writer.json"))) {
+      throw new StateDirError(
+        "this archive is claimed by a PlaudPort writer that keeps its state outside the archive; set PLAUDPORT_STATE_DIR to that writer's state dir (the ledger inside the archive is not the current one)",
+        { claimed: true },
+      );
+    }
+    if (maybeSynced(root, home)) {
+      throw new StateDirError(
+        "this archive is in a folder that may be synced (iCloud Drive, Documents or Desktop); set PLAUDPORT_STATE_DIR to an unsynced local folder — PlaudPort will not open a ledger or lock inside a synced archive",
+      );
+    }
+    return;
+  }
+  assertStatePaths(root, stateDir, home);
   checkBinding(root, stateDir, { create: false });
 }
