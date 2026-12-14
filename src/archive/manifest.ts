@@ -54,6 +54,26 @@ export const AudioStatusSchema = z.object({
 });
 export type AudioStatus = z.infer<typeof AudioStatusSchema>;
 
+/**
+ * Which kind of run FIRST discovered a recording (PRD §13 overlap calibration;
+ * issue #13). Only `ordinary` discoveries measure how late Plaud shows a
+ * recording; every other kind measures when the owner ran a backfill:
+ *
+ *   ordinary   a plain `pull`, inside its own overlap window
+ *   initial    a plain `pull` with no earlier coverage (the first ever)
+ *   resumed    a plain `pull`, in the part of its window that resumes an
+ *              earlier unfinished listing
+ *   range      `pull --since` and/or `--until`
+ *   all        `pull --all`
+ *   reconcile  `pull --reconcile`
+ *
+ * Set once, when the recording is initialized, and carried unchanged by every
+ * later manifest. `null` = a manifest written before provenance existed
+ * (unknown; never counted).
+ */
+export const FIRST_SEEN_BY = ["ordinary", "initial", "resumed", "range", "all", "reconcile"] as const;
+export type FirstSeenBy = (typeof FIRST_SEEN_BY)[number];
+
 export const ManifestSchema = z.object({
   schema: z.literal(2),
   id: z.string(),
@@ -69,6 +89,7 @@ export const ManifestSchema = z.object({
   current: RevEntrySchema,
   history: z.array(RevEntrySchema),
   firstSeenAt: z.string(),
+  firstSeenBy: z.enum(FIRST_SEEN_BY).nullable().default(null),
   lastSeenAt: z.string(),
   states: z.object({
     audio: AudioStatusSchema,

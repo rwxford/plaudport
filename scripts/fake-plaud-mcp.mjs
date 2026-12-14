@@ -165,7 +165,12 @@ server.registerTool(
   async ({ page, page_size, date_from, date_to }) => {
     const g = gate("list_files");
     if (g) return g;
-    const day = (s) => new Date(/Z$/.test(s) ? s : s + "Z").toISOString().slice(0, 10);
+    // Like the pinned package, date_from/date_to are LOCAL days of this process (TZ).
+    const day = (s) => {
+      const d = new Date(/Z$/.test(s) ? s : s + "Z");
+      const p = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+    };
     const items = visible()
       .filter((r) => (!date_from || day(r.start_at) >= date_from) && (!date_to || day(r.start_at) <= date_to))
       .sort((a, b) => (a.start_at < b.start_at ? 1 : -1));

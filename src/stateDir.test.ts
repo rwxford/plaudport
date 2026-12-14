@@ -872,3 +872,25 @@ test("[codex b0c6605 F1] legacy layout: a symlinked entry in <archive>/.plaudpor
   }
   assert.deepEqual(readdirSync(docs), []);
 });
+
+test("[main + split] with PLAUDPORT_STATE_DIR set, pull records firstSeenBy and report --lag builds its readout from the local ledger", async () => {
+  const s = setup({ split: true, lateFromRun: 3 });
+  await s.pull({ since: "2026-11-01" }, T); // range
+  await s.pull({}, new Date(T.getTime() + 1 * H)); // ordinary, nothing new
+  const late = await s.pull({}, new Date(T.getTime() + 2 * H)); // ordinary, finds the late recording
+  assert.equal(late.report.newIds, 1);
+  assert.equal((await (async () => {
+    const l = new Ledger(ledgerPath(s.root, s.stateDir), { readonly: true });
+    try {
+      return (l.db.prepare("SELECT first_seen_by b FROM sync_lag_samples WHERE id=?").get(s.late.id) as { b: string }).b;
+    } finally {
+      l.close();
+    }
+  })()), "ordinary");
+  const r = (await buildReport(s.root, { retryReportAfter: 3, overlapDays: 14, textTimeoutDays: 7, lag: true, stateDir: s.stateDir, minLagSamples: 1 }))!;
+  assert.equal(r.lag!.eligibleSamples, 1);
+  assert.deepEqual(r.lag!.excluded, { range: 3 });
+  assert.equal(r.lag!.ordinaryFirstSeenHours.max, 71, "start 2026-11-02T15:00Z, first seen 2026-11-05T14:00Z");
+  assert.equal(r.lag!.impliedOverlapDays, 6, "2 × 71 h = 5.9 days, rounded up");
+  assert.deepEqual(walk(s.root).filter((f) => STATE_FILE.test(f)), [], "nothing local in the synced archive");
+});

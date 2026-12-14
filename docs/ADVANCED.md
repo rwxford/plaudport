@@ -54,7 +54,7 @@ freshness); they're listed and commented out at the bottom of `.env.example`.
 | `npm run pull -- --reconcile` | v2: list the whole library and log anything missing as a discovery defect (exit 2), then archive it |
 | `npm run pull -- --reconcile --compare-only [--since D] [--until D]` | v2: the same comparison, writing nothing; `--since`/`--until` scope it to local days (a bounded check that reports listed, archived and missing in scope) |
 | `npm run pull -- --recheck-text <id>… \| --all` | v2: reopen Plaud artifacts that aged out to `absent` |
-| `npm run report -- [--lag] [--verify-audio N] [--json]` | v2: archive state, retries, sync-lag calibration, audio re-hash |
+| `npm run report -- [--lag] [--verify-audio N] [--json]` | v2: archive state, retries, sync-lag calibration, audio re-hash. `--lag` recommends an overlap window (2 × the longest first-seen lag of recordings first found by an ordinary `pull`, rounded up to days; an upper bound, since it includes time between pulls) once there are ≥ 20 such recordings, and says "insufficient evidence" until then. Backfill (`--since`/`--until`, `--all`, `--reconcile`, first-ever pull, resumed ranges) and pre-provenance recordings are listed as excluded. `created_at − start_at` is printed as a diagnostic only. It never changes `PLAUDPORT_PULL_OVERLAP_DAYS` |
 | `npm run gate -- g3b start` / `g3b finish` | v2 gate G3b: keep one real audio URL, and 24 h later confirm it is refused and a refreshed one downloads the archived bytes |
 | `npm run index -- rebuild` | v2: rebuild the ledger's derived tables from manifests alone |
 | `npm run probe:share -- "<link>"` | Report what a public share link exposes |

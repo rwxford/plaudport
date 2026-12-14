@@ -89,13 +89,16 @@ the owner question in PR #12.
   from an ordinary pull's listing, although the listing already held
   recordings that started after it, is **found by a later ordinary pull**
   inside the overlap window. That is the failure FR1a guards against.
-- **`report --lag` implied overlap is unreliable (found 2026-12-12).** It
-  is computed from `created_at − start_at`, which reads 0 for late syncs
-  (above), so it can **understate** the window: the current readout ("2 days
-  vs 14") must not be used to shorten `PLAUDPORT_PULL_OVERLAP_DAYS`. The §13
-  rule measures first appearance in the listing, which `first_seen_at`
-  records but backfills inflate. Fixing the readout is a follow-up (owner
-  question in PR #12); the 14-day default stays.
+- **`report --lag` implied overlap was unreliable (found 2026-12-12; fixed
+  for issue #13).** It was computed from `created_at − start_at`, which reads
+  0 for late syncs (above), so it could **understate** the window; the
+  readout from before the fix ("2 days vs 14") must not be used. The fix
+  records in each manifest which kind of run first discovered the recording
+  and recommends 2 × the longest first-seen lag of **ordinary-pull**
+  discoveries only, labelled an upper bound, with no number below 20 such
+  samples. Recordings archived before the fix carry no provenance and are
+  excluded, so the owner's archive shows "insufficient evidence" until 20
+  new recordings have been found by ordinary pulls. The 14-day default stays.
 - **FR3 live:** highlights (`mark_memo`) present on 6 of 151 recordings.
 
 ## Storage workflow pilot (iCloud Drive, D9) — pending (owner)
@@ -149,6 +152,6 @@ after this pilot passes and O9 is answered.
 
 Overlap window (14 d) and text timeout (7 d) calibration: measurement
 installed (`report --lag`); decision at 30 days of samples or P6, whichever is
-first. Until the `report --lag` follow-up above lands, judge the window from
-`first_seen_at − start_at` of recordings found by ordinary pulls, not from
-the printed implied overlap. Restore verification (FR14d) is P5.
+first. `report --lag` informs that decision from ordinary-pull discoveries
+only (issue #13) and never changes the setting; the calibration itself is
+still **pending** (owner, ongoing). Restore verification (FR14d) is P5.

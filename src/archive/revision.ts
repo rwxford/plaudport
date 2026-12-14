@@ -19,6 +19,7 @@ import {
   type Artifact,
   type ArtifactStatus,
   type AudioStatus,
+  type FirstSeenBy,
   type Manifest,
   type RevEntry,
 } from "./manifest.js";
@@ -62,6 +63,8 @@ export interface MetaDoc extends RecordingFacts {
   detail: unknown | null;
   observed: {
     firstSeenAt: string;
+    /** Absent in meta.json written before provenance existed (= unknown). */
+    firstSeenBy?: FirstSeenBy | null;
     lastSeenAt: string;
     audio: AudioStatus;
     textPendingSince: string | null;
@@ -166,6 +169,8 @@ export interface InitInput {
   now: Date;
   audio: AudioStatus;
   artifacts: Record<Artifact, ArtifactStatus>;
+  /** The kind of run discovering it (issue #13). Omitted only by old callers/tests: unknown. */
+  firstSeenBy?: FirstSeenBy | null;
 }
 
 export function buildMeta(
@@ -193,6 +198,7 @@ function manifestFromMeta(meta: MetaDoc, entry: RevEntry): Manifest {
     current: entry,
     history: [],
     firstSeenAt: meta.observed.firstSeenAt,
+    firstSeenBy: meta.observed.firstSeenBy ?? null,
     lastSeenAt: meta.observed.lastSeenAt,
     states: {
       audio: meta.observed.audio,
@@ -217,7 +223,7 @@ export function initializeRecording(root: string, input: InitInput): Manifest {
     input.rel,
     input.listing,
     null,
-    { firstSeenAt: at, lastSeenAt: at, audio: input.audio, textPendingSince: at, artifacts: input.artifacts },
+    { firstSeenAt: at, firstSeenBy: input.firstSeenBy ?? null, lastSeenAt: at, audio: input.audio, textPendingSince: at, artifacts: input.artifacts },
     input.now,
   );
   const entry = writeRevision(recDir, { [META]: JSON.stringify(meta, null, 2) + "\n" }, input.now);
