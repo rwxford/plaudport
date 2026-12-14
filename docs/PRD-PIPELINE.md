@@ -369,8 +369,9 @@ Phase 2, still blocked on a credential).
     writer runs. The G3b gate's signed URL goes only to the local state dir;
     the gate refuses a legacy-layout run on a claimed or maybe-synced archive
     and a scratch path that resolves elsewhere.
-    `doctor` fails a state dir that may be synced and warns when a legacy
-    archive (state inside it) may be synced. A pull never reads archived
+    `doctor` fails a state dir that may be synced. A writer in the legacy
+    layout (no `PLAUDPORT_STATE_DIR`) refuses an archive that may be synced,
+    before creating anything, and `doctor` fails that setup. A pull never reads archived
     audio, so audio iCloud has offloaded is neither re-downloaded nor
     reported missing; `report --verify-audio` reads it and so downloads it.
   - FR14b. **Atomic recording revisions, not just atomic files.** Per-file

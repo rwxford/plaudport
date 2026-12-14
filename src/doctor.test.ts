@@ -122,9 +122,9 @@ test("split layout: the archive's writer claim — this Mac ok, another writer f
   assert.match(other.detail, /--claim-archive/);
 });
 
-test("legacy layout in a synced folder: warn to move the ledger and lock out", () => {
+test("legacy layout in a synced folder: fail — writers refuse it (pilot P4)", () => {
   const r = runDoctor(env({}, { archiveRoot: "/Users/owner/Documents/PlaudPort Archive", stateDir: "/Users/owner/Documents/PlaudPort Archive/.plaudport" }));
-  assert.equal(find(r, "Local state").status, "warn");
+  assert.equal(find(r, "Local state").status, "fail");
   assert.match(find(r, "Local state").detail, /PLAUDPORT_STATE_DIR/);
   assert.equal(r.checks.find((c) => c.name === "Archive writer"), undefined);
 });

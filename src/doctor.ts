@@ -173,7 +173,7 @@ export function runDoctor(env: DoctorEnv): { checks: Check[]; ok: boolean } {
       );
   } else {
     if (maybeSynced(root, env.home)) {
-      add("Local state", "warn", `the ledger and lock are inside an archive that may be synced (${root}) — set PLAUDPORT_STATE_DIR to an unsynced local directory`);
+      add("Local state", "fail", `the archive may be synced (${root}) and PLAUDPORT_STATE_DIR is unset — pull, index rebuild and the gate refuse to write the ledger, lock and reports into it; set PLAUDPORT_STATE_DIR to an unsynced local directory`);
     } else {
       add("Local state", "ok", `inside the archive (${join(root, ".plaudport")})`);
     }

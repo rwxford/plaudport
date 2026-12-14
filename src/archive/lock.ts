@@ -5,7 +5,7 @@ import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { ensureDirDurable, fsyncDir, writeFileAtomic } from "./fsx.js";
 import { archiveStateDir, defaultStateDir, lockDbPath, lockInfoPath } from "./layout.js";
-import { assertStatePaths, checkBinding, isSplit, resolveReal } from "./statePaths.js";
+import { assertStatePaths, checkBinding, isSplit, maybeSynced, resolveReal, StateDirError } from "./statePaths.js";
 
 export { isSplit };
 
@@ -110,6 +110,15 @@ export class ArchiveLock {
     const split = isSplit(root, stateDir);
     // Resolved-path checks BEFORE anything is created (Codex review of 03102c6, F2).
     if (split) assertStatePaths(root, stateDir);
+    // Legacy layout in a folder that may be synced: the ledger, lock and run
+    // reports would land in the synced tree (FR14a, D9). Refused before
+    // anything is created — the owner's pilot P4 found exactly these files
+    // from a run without PLAUDPORT_STATE_DIR.
+    else if (maybeSynced(root, TEST_HOOKS.home ?? homedir())) {
+      throw new StateDirError(
+        "this archive is in a folder that may be synced (iCloud Drive, Documents or Desktop); set PLAUDPORT_STATE_DIR to an unsynced local folder so the ledger, lock and reports stay out of it",
+      );
+    }
     // A claimed archive is written only by its claimant: refuse before creating
     // a lock file anywhere (F1 — a legacy-mode command must not slip past it).
     if (!takeClaim) refuseUnlessMine(readClaimState(root), split, stateDir);
@@ -282,7 +291,7 @@ export class ArchiveClaimedError extends Error {
 const claimPath = (root: string) => join(archiveStateDir(root), "writer.json");
 
 /** Test seam: runs between "no claim yet" and creating the first one. */
-export const TEST_HOOKS: { beforeFirstClaim?: () => void } = {};
+export const TEST_HOOKS: { beforeFirstClaim?: () => void; home?: string } = {};
 
 /**
  * This Mac's PlaudPort identity: a random id created once in the unsynced

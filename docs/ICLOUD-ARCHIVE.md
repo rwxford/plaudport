@@ -25,7 +25,14 @@ PLAUDPORT_STATE_DIR="~/Library/Application Support/PlaudPort/state"
 Leave `PLAUDPORT_STATE_DIR` unset and nothing changes: the ledger and lock stay
 in `<archive>/.plaudport/` (the legacy layout). Don't use that layout in a
 synced folder, because a sync client copies a database in the middle of a
-write and doesn't honour POSIX locks. `doctor` warns about it.
+write and doesn't honour POSIX locks. A writer (`pull`, `index rebuild`,
+`gate`) run without `PLAUDPORT_STATE_DIR` on an archive in iCloud Drive,
+Documents or Desktop is **refused** before it creates anything, and `doctor`
+fails it. The pilot's P4 found the files such a run had left.
+
+**Use only a PlaudPort version that has `PLAUDPORT_STATE_DIR`** against a
+split-layout archive. An older checkout ignores the setting and writes its
+ledger, lock and reports into the archive.
 
 `~/Documents` is synced to iCloud only when **System Settings → Apple Account →
 iCloud → iCloud Drive → Desktop & Documents Folders** is on. `doctor` can't

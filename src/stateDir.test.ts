@@ -484,3 +484,23 @@ test("[pilot 2026-12-14] the writer id does not depend on the host name: one Mac
   writeFileSync(p, JSON.stringify({ ...JSON.parse(readFileSync(p, "utf8")), host: "renamed-host.lan" }));
   assert.equal((await s.pull({}, new Date(T.getTime() + H))).exitCode, EXIT.ok);
 });
+
+test("[pilot P4] a run without PLAUDPORT_STATE_DIR on an archive that may be synced writes nothing into it", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pp-home-"));
+  const root = join(home, "Documents", "PlaudPort Pilot");
+  const fake = new FakePlaud({ recordings: [fakeRecording(1, "2026-11-02T09:00:00")] });
+  TEST_HOOKS.home = home;
+  try {
+    const r = await runPull({ since: "2026-11-01", until: "2026-11-02" }, { cfg: cfgFor(root), openSource: () => fake.open(), isAllowedHost: allow, now: () => T, log: () => {} });
+    assert.equal(r.exitCode, EXIT.error);
+    assert.match(r.report.note ?? "", /PLAUDPORT_STATE_DIR/);
+    assert.throws(() => ArchiveLock.tryAcquire(root, T), StateDirError);
+  } finally {
+    TEST_HOOKS.home = undefined;
+  }
+  assert.deepEqual(walk(root), [], "no ledger, lock or report in the synced archive (the 6 files P4 found)");
+  // The same archive with split state works.
+  const ok = await runPull({ since: "2026-11-01", until: "2026-11-02" }, { cfg: cfgFor(root, join(home, "state"), home), openSource: () => fake.open(), isAllowedHost: allow, now: () => T, log: () => {} });
+  assert.equal(ok.exitCode, EXIT.ok);
+  assert.deepEqual(walk(root).filter((f) => STATE_FILE.test(f)), []);
+});
