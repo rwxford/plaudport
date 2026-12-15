@@ -6,7 +6,7 @@ Milestone P0 of [`PRD-PIPELINE.md`](PRD-PIPELINE.md) §9; checklist from
 never recording ids, titles or transcript text. A check not yet run is
 **pending**, with who runs it; a simulated check never stands in for a live one.
 
-**Status: automated checks pass. Live-account: G1 provisional; G1a, G2, G3b, G4, G5, G7 pass; G1c and G6 pass on the archived range (2026-11-15 onward) with the full library pending storage (owner).**
+**Status: automated checks pass. Live-account: G1 provisional; G1a, G2, G3b, G4, G5, G7 pass; G1c and G6 pass on the archived range (2026-11-15 onward), with the full library pending (owner): it needs O9 answered and the full archive migrated and backfilled. The iCloud storage workflow pilot (D9) passed on `01f77db` (2026-12-15); it proves the split-state storage workflow only, not G1, G1c or G6.**
 
 | # | Check | Class | Status | Evidence |
 |---|---|---|---|---|
@@ -41,6 +41,8 @@ the owner question in PR #12.
 - **R2 — refresh-token lifetime.** `plaudport doctor` prints the refresh
   token's expiry date after `login`; record it here, and the date of the
   first `AuthError` (exit 4) if one happens.
+  *2026-12-15 (owner, `doctor` on `01f77db`):* Plaud login ✓, refresh token
+  **valid until 2026-12-21**. No `AuthError` recorded yet.
 - **Audio host — found 2026-12-09.** The first live pull (one day, 8
   recordings) refused all 8 downloads: `get_file`'s presigned audio comes from
   `prod-plaud-content-storage.s3-accelerate.amazonaws.com`. Added to the
@@ -101,24 +103,40 @@ the owner question in PR #12.
   new recordings have been found by ordinary pulls. The 14-day default stays.
 - **FR3 live:** highlights (`mark_memo`) present on 6 of 151 recordings.
 
-## Storage workflow pilot (iCloud Drive, D9) — pending (owner)
+## Storage workflow pilot (iCloud Drive, D9) — pass on `01f77db` (owner, 2026-12-15)
 
 Evidence class **b** (owner's Mac, live account). It covers the storage workflow
 only and does not stand in for the full-library G1c or G6. The steps (P1–P10)
 are in [`ICLOUD-ARCHIVE.md`](ICLOUD-ARCHIVE.md#pilot-before-any-migration).
 
-- **On hold:** until the split-state PR's review approves its exact head
-  (Codex requested changes at `03102c6` and `79633e7`). The owner ran P1–P4
-  on `79633e7` on 2026-12-14; those 8 recordings are now in iCloud Drive.
+- **Result:** every step **passes** on merged `main` at `01f77db` (the
+  split-state PR, #15), run by the owner on 2026-12-15 (UTC).
+- **What it proves:** the iCloud **split-state storage workflow** — archive in
+  iCloud Drive, ledger, lock and reports in local state — for one bounded day.
+  It does **not** settle G1 (still **provisional**), and the **full-library G1c
+  and G6 stay pending**: they wait for **O9** and for the full archive to be
+  migrated and backfilled. **O9** (whether customer audio may live in iCloud
+  Drive) is still an **open owner decision** that must be answered before the
+  main archive is migrated.
+- **History:** a first run on `79633e7` (2026-12-14) found two defects:
+  - **P4:** 6 pre-guard legacy files in the archive's `.plaudport/`, written by a
+    pull without `PLAUDPORT_STATE_DIR`;
+  - **P7:** a writer id that included the host name, so the same Mac was refused
+    as "another writer".
+
+  Both were fixed in PR #15 (writers refuse the legacy layout on a
+  maybe-synced archive; the writer id uses a machine id). On `01f77db` the
+  6 files were removed and P4 verified clean, and the claim was upgraded once
+  with `doctor --claim-archive`.
 - **Archive:** a separate test archive at `~/Documents/PlaudPort Pilot`, with
-  its state in `~/Library/Application Support/PlaudPort/pilot-state`. The
-  existing archive is untouched.
-- **Prerequisites:**
+  its state in `~/Library/Application Support/PlaudPort/pilot-state`
+  (`PLAUDPORT_STATE_DIR`). The existing archive is untouched.
+- **Prerequisites (met):**
   - Desktop & Documents in iCloud Drive is on;
-  - D is proposed as **2026-12-11** (owner, 2026-12-13);
-  - while O9 is open, the owner confirms D's recordings may be stored in
-    iCloud, or uses synthetic or test recordings;
-  - the split-state PR is checked out at the approved head.
+  - D = **2026-12-11** (8 recordings);
+  - the owner confirmed D's recordings may be stored in iCloud for the pilot
+    (O9 stays open for the main archive);
+  - merged `main` at `01f77db`.
 - **Bounded:** every writing step is limited to D. Compare-only uses
   `--since D --until D`.
 - **Automated (class a), done:** `src/stateDir.test.ts` covers
@@ -134,19 +152,19 @@ are in [`ICLOUD-ARCHIVE.md`](ICLOUD-ARCHIVE.md#pilot-before-any-migration).
 
 | Step | Result |
 |---|---|
-| P1 preflight | **pass** (owner, 2026-12-14, head `79633e7`): Local state ✓ outside the archive, Archive writer ✓ unclaimed, lock free |
-| P2 pilot pull (D = 2026-12-11, `--since D --until D`) | **pass**: listed 8 (1 page), new 8, audio 8 ok / 0 failed, text +26 artifacts, 49 requests, 0 rate-limited |
-| P3 checksums | **pass**: `report --verify-audio 100` 8/8 match |
-| P4 no local state in the synced tree | **FAIL — open.** The `find` counted **6** paths, expected 0: in the archive's `.plaudport/`, `lock`, `lock.sqlite`, `ledger.sqlite` (+ `-wal`, `-shm`) and one run report. **Probable cause, not yet confirmed:** the legacy layout written by a pull run without `PLAUDPORT_STATE_DIR`, about a minute before the split pull (report timestamp). Writers now refuse that layout on a maybe-synced archive. P4 stays an open failure until the files are removed and a rerun on the approved head reports **0** unexpected files. The pilot is **paused here**; the P6 and P7 results below were taken before the pause and are recorded as observed. |
+| P1 preflight | **pass** (owner, 2026-12-15, `01f77db`). `doctor` after the claim upgrade: Node v26.10.0 ✓ · `better-sqlite3` native module ✓ · Plaud MCP `0.3.14` ✓ · Plaud login ✓ · Local state ✓ outside the archive · Archive writer ✓ (this Mac) · Archive lock ✓ free. First run on `79633e7` (2026-12-14) also passed: writer unclaimed, lock free |
+| P2 pilot pull (D = 2026-12-11, `--since D --until D`) | **pass** (owner, 2026-12-14, `79633e7`): listed 8 (1 page), new 8, audio 8 ok / 0 failed, text +26 artifacts, 49 requests, 0 rate-limited. The same 8 recordings are re-checked on `01f77db` by P7–P10 |
+| P3 checksums | **pass** (owner, 2026-12-14, `79633e7`): `report --verify-audio 100` 8/8 match; re-verified on `01f77db` by P9 |
+| P4 no local state in the synced tree | **pass** (owner, 2026-12-15, `01f77db`). The 6 pre-guard legacy files found on `79633e7` (`lock`, `lock.sqlite`, `ledger.sqlite` + `-wal`, `-shm`, one run report) were removed; the `find` counts **0**, and `ls -A` of the archive's `.plaudport/` shows only `discovery.json` and `writer.json`. Rechecked after P8 and after P10: **0** both times |
 | P5 Finder shows uploaded | not recorded on its own; P6 succeeding implies it, because macOS can only remove the download of a file iCloud already holds |
-| P6 Remove Download (dataless count) | **pass** (owner, 2026-12-14): `ls -lO … \| grep -c dataless` = **8** of 8 |
-| P7 second pull, audio offloaded: no re-download, no duplicates | **blocked, then fixed**: on `79633e7` the bounded pull was refused as "claimed by another writer" — the same Mac, but the writer id included `os.hostname()`, which macOS changes with the network. Fixed by a machine id that doesn't depend on the host name. **Pending:** the pilot is **paused at P4** (Codex, 2026-12-14). P7 is rerun on the approved head after P4 passes; it needs one `doctor --claim-archive` first, because the pilot claim still carries the old-style id |
-| P8 compare-only: 0 missing in scope | pending |
-| P9 sample retrieved and re-verified | pending |
-| P10 rebuild into a fresh local ledger | pending |
+| P6 Remove Download (dataless count) | **pass** (owner, 2026-12-14): `ls -lO … \| grep -c dataless` = **8** of 8; still **8** before P7 on `01f77db` |
+| P7 second pull, audio offloaded: no re-download, no duplicates | **pass** (owner, 2026-12-15, `01f77db`), after one `doctor --claim-archive` to upgrade the old-style claim: `pull --since D --until D` listed 8 (1 page), new 0, audio 0 ok / 0 failed, text +0 artifacts, 0 bundles resolved, 11 requests, 0 rate-limited. Dataless count **8 before, 8 after**: nothing re-downloaded |
+| P8 compare-only: 0 missing in scope | **pass** (owner, 2026-12-15, `01f77db`): `pull --reconcile --compare-only --since D --until D`: 1,139 in Plaud, 8 in the archive · bounded to D: **8 in scope, 8 archived, 0 missing** · 1,131 outside it (not archived by choice) · **0** archived but no longer listed. Recording folders: **8** |
+| P9 sample retrieved and re-verified | **pass** (owner, 2026-12-15, `01f77db`): `report --verify-audio 3` **3/3 match**; the 3 offloaded files were downloaded on demand and matched their sha256 |
+| P10 rebuild into a fresh local ledger | **pass** (owner, 2026-12-15, `01f77db`): with `pilot-state` moved aside, `index rebuild` succeeded without `--claim-archive` (the writer id is kept at the same state path): 8 recording dirs → **8 indexed**, 0 corrupt, 0 orphaned. `report` reproduced all 8 recordings and every artifact count: `audio_ok` 8; `plaud_text_ok` 4, `plaud_text_pending` 4; transcript present 8; note present 8; outline present 6 / pending 2; polish present 4 / pending 4; highlights absent 4 / pending 4 |
 
-Migrating the existing archive to iCloud Drive is a separate owner decision
-after this pilot passes and O9 is answered.
+Migrating the existing archive to iCloud Drive is a separate owner decision,
+now that this pilot has passed. It waits for O9 to be answered.
 
 ## Pending by design (class c)
 
