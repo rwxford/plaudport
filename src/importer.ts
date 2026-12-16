@@ -90,6 +90,11 @@ export async function importArchive(opts: ImportOptions): Promise<ImportResult> 
     };
   }
 
+  if (previous?.artifactErrors?.length) {
+    throw new UploadError("The local backup of this share is incomplete, so it was not uploaded to Plaud.",
+      `Fetch the share again to complete it. Missing: ${previous.artifactErrors.join("; ")}`);
+  }
+
   assertTokenUsable();
 
   // Where the recording lands is decided here: the bearer's own Personal

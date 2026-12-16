@@ -42,7 +42,17 @@ Each object is one artifact, downloaded from its presigned `content_url` on
 → `filename`, `meta.start_time`/`duration`, utterance arrays unchanged, the
 summary as one note), so the archive files and formats are unchanged. The audio
 URL is re-read from a fresh access call right before downloading, since it
-expires. Every artifact host is checked against `PLAUD_ALLOWED_HOSTS`.
+expires. Every artifact host is checked against `PLAUD_ALLOWED_HOSTS`, and
+redirects are refused rather than followed, so the allowlist sees every host
+contacted. A text artifact is read as a stream and cut off at 50 MiB (and its
+gzip output capped the same).
+
+Each text artifact is fetched on its own. If one fails (an expired link, a
+refused host, a body over the cap), the others and the audio are still
+archived; the failures go in `detail.json` as `artifact_errors` and in the
+manifest as `artifactErrors`. An archive with `artifactErrors` is incomplete:
+`import:audio` and the web UI refuse to upload it until a re-fetch completes
+it, and a clean re-fetch clears the field.
 
 Verified: unit tests, the fake-Plaud self-test, and a live `fetch:share` of a
 real link (2026-12-15: audio, both transcripts and metadata archived).

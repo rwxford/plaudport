@@ -44,12 +44,38 @@ before(async () => {
       if (url.startsWith("/store/polished_transcript.json.gz")) return void res.end(gzipSync(JSON.stringify(V4_POLISHED)));
       if (url.startsWith("/store/outline.json")) return void res.end(JSON.stringify(V4_OUTLINE));
       if (url.startsWith("/store/summary.md")) return void res.end(V4_SUMMARY);
+      if (url.startsWith("/store/forbidden")) { res.writeHead(403); return void res.end("Request has expired"); }
+      // A redirect, even to an allowlisted host, is refused: fetch would follow
+      // it without the allowlist seeing the destination.
+      if (url.startsWith("/store/redirect")) { res.writeHead(302, { location: "/store/outline.json" }); return void res.end(); }
+      if (url.startsWith("/store/huge")) {
+        // Chunked, no content-length: the cap must hold while reading.
+        const mb = Buffer.alloc(1024 * 1024, 0x20);
+        let sent = 0;
+        const pump = () => {
+          while (sent < 60) {
+            sent++;
+            if (!res.write(mb)) return void res.once("drain", pump);
+          }
+          res.end();
+        };
+        res.on("error", () => {});
+        return void pump();
+      }
       res.writeHead(404);
       return void res.end();
     }
     res.writeHead(200, { "content-type": "application/json" });
     if (url.includes("::v4token")) return void res.end(JSON.stringify(v4Body()));
     if (url.includes("::v4noaudio")) return void res.end(JSON.stringify(v4Body(false)));
+    const swap = (index: number, path: string) => {
+      const body = v4Body();
+      body.data.objects[index]!.content_url = `http://127.0.0.1:${port}${path}`;
+      return void res.end(JSON.stringify(body));
+    };
+    if (url.includes("::v4partial")) return swap(3, "/store/forbidden"); // SUMMARY
+    if (url.includes("::v4redirect")) return swap(1, "/store/redirect"); // TRANSCRIPT
+    if (url.includes("::v4huge")) return swap(4, "/store/huge"); // OUTLINE
     if (url.includes("::v4evilhost")) {
       const body = v4Body();
       body.data.objects[1]!.content_url = "https://evil.example/transcript.json.gz";
@@ -144,11 +170,40 @@ test("a v4 share's audio URL comes from its AUDIO_TRANSCODED object; no /audio c
   await assert.rejects(mod.fetchShareAudioUrl(refFor("v4noaudio")), /lists no audio/);
 });
 
-test("a v4 artifact on a host outside the allowlist is refused", async () => {
-  await assert.rejects(mod.fetchShareDetail(refFor("v4evilhost")), (e: unknown) => {
-    assert.ok(e instanceof mod.ShareApiError);
-    assert.match(e.message, /not in PLAUD_ALLOWED_HOSTS/);
-    return true;
-  });
+test("a v4 artifact on a host outside the allowlist is refused and never contacted", async () => {
+  const detail = await mod.fetchShareDetail(refFor("v4evilhost"));
+  assert.match(detail.artifact_errors?.join("\n") ?? "", /not in PLAUD_ALLOWED_HOSTS/);
+  assert.equal(detail.data_file?.trans_result, undefined);
   assert.ok(!seen.some((r) => (r.headers.host ?? "").includes("evil.example")));
+});
+
+// Codex review of 19b1e55, finding 2.
+test("a redirect from share storage is refused, not followed", async () => {
+  const before = seen.length;
+  const detail = await mod.fetchShareDetail(refFor("v4redirect"));
+  assert.match(detail.artifact_errors?.join("\n") ?? "", /transcript.*redirect/);
+  assert.equal(detail.data_file?.trans_result, undefined, "the redirect target was not used");
+  const outlineFetches = seen.slice(before).filter((r) => r.url.startsWith("/store/outline.json"));
+  assert.equal(outlineFetches.length, 1, "only the outline's own fetch reached outline.json");
+});
+
+// Codex review of 19b1e55, finding 3.
+test("an artifact over the size cap is cut off while reading", async () => {
+  const detail = await mod.fetchShareDetail(refFor("v4huge"));
+  assert.match(detail.artifact_errors?.join("\n") ?? "", /outline is unexpectedly large \(over 52428800 bytes\)/);
+  assert.equal(detail.data_file?.outline_result, undefined);
+  assert.deepEqual(detail.data_file?.trans_result, V4_TRANSCRIPT, "the others still arrive");
+});
+
+// Codex review of 19b1e55, finding 4.
+test("one failed artifact does not cost the others", async () => {
+  const detail = await mod.fetchShareDetail(refFor("v4partial"));
+  assert.match(detail.artifact_errors?.join("\n") ?? "", /HTTP 403 downloading the share's summary/);
+  assert.equal(detail.data_file?.notes_list, undefined);
+  assert.deepEqual(detail.data_file?.trans_result, V4_TRANSCRIPT);
+  assert.deepEqual(detail.data_file?.transaction_polish, V4_POLISHED);
+  assert.deepEqual(detail.data_file?.outline_result, V4_OUTLINE);
+  assert.equal(detail.is_audio, 1);
+  // A complete share carries no errors.
+  assert.equal((await mod.fetchShareDetail(refFor("v4token"))).artifact_errors, undefined);
 });

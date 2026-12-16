@@ -143,6 +143,10 @@ refresh endpoint that has not been captured — see `docs/UPLOAD-API.md`.
   verification is unchanged. Automated tests and the fake-Plaud self-test pass;
   **live re-verification of criteria 2 and 3 on v4 is pending** (owner, on the
   first real import). Shapes: `docs/UPLOAD-API.md`.
+  v4 shares list each artifact as its own presigned object. One that fails to
+  download no longer stops the archive: the rest and the audio are saved, the
+  failure is recorded, and the upload waits for a re-fetch that completes the
+  backup (`docs/SHARE-API.md`).
 - **S3 — Attach + verify.** ✅ Verification via the official MCP works.
   **Attaching the original transcript is still open, and still worth doing.**
   An imported recording arrives as audio only; transcription is owner-initiated

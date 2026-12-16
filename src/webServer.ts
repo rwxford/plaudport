@@ -268,13 +268,17 @@ export async function runImport(jobs: Jobs, job: Job, req: ImportRequest, locks 
       // Hold the share's lock across archive AND import, so a second job for the
       // same link can't interleave file writes or slip past the duplicate check.
       const outcome = await locks.run(ref.shareId, async (): Promise<Outcome> => {
-        const { dir, manifest, audioError } = await archiveShare(ref, { log: (l) => log(`   ${l.trim()}`) });
+        const { dir, manifest, audioError, artifactErrors } = await archiveShare(ref, { log: (l) => log(`   ${l.trim()}`) });
         job.backups.set(i, dir);
         const metadata = { index: i, title: manifest.title, recordedAt: manifest.recordedAt, duration: humanDuration(manifest.durationMs ?? undefined), hasBackup: true };
         jobs.update(job, { ...metadata, stage: "saved" });
         log(`   ${manifest.title}`);
         log(`   ${humanDuration(manifest.durationMs ?? undefined)}, ${manifest.counts.utterances} utterances`);
 
+        if (artifactErrors?.length) {
+          for (const e of artifactErrors) log(`   MISSING: ${e}`);
+          return { ...metadata, url, shareId: ref.shareId, status: "failed", detail: "Part of the share's text could not be downloaded; what was available is saved on this Mac. Retry to complete the backup. Nothing was imported to Plaud." };
+        }
         if (audioError || !manifest.audio) {
           log(`   NO AUDIO: ${audioError ?? "this share has none"}`);
           if (audioError) {

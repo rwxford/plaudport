@@ -150,10 +150,15 @@ async function main() {
     console.log(`\n${position ? `${position} ` : ""}${ref.shareId}`);
 
     try {
-      const { dir, manifest, audioError } = await archiveShare(ref, { log: (l) => console.log(`   ${l.trim()}`) });
+      const { dir, manifest, audioError, artifactErrors } = await archiveShare(ref, { log: (l) => console.log(`   ${l.trim()}`) });
       console.log(`   ${manifest.title}`);
       console.log(`   ${humanDuration(manifest.durationMs ?? undefined)}, ${manifest.counts.utterances} utterances`);
 
+      if (artifactErrors?.length) {
+        for (const e of artifactErrors) console.log(`   MISSING: ${e}`);
+        outcomes.push({ url, shareId: ref.shareId, title: manifest.title, status: "archived", detail: "backup incomplete; re-run to retry. Not imported." });
+        continue;
+      }
       if (audioError) {
         console.log(`   NO AUDIO: ${audioError}`);
         outcomes.push({ url, shareId: ref.shareId, title: manifest.title, status: "archived", detail: audioError });

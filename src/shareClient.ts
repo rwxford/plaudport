@@ -67,6 +67,12 @@ export interface ShareDetail {
     outline_result?: OutlineTopic[];
     notes_list?: ShareNote[];
   };
+  /**
+   * Added by PlaudPort, not Plaud: text artifacts a v4 share listed but that
+   * could not be downloaded. The rest of the share is still archived; a backup
+   * with any entry here is incomplete and is not uploaded.
+   */
+  artifact_errors?: string[];
 }
 
 /** One object of a v4 share: a presigned URL to one artifact. */
@@ -198,33 +204,71 @@ const accessUrl = (ref: ShareRef) => `${config.shareApiBase}/share/v4/access/${r
 /** The largest text artifact we will download from a share (a long transcript is a few MB). */
 const MAX_ARTIFACT_BYTES = 50 * 1024 * 1024;
 
+/** Read a response body, cancelling it as soon as it passes `limit` bytes. */
+async function readCapped(res: Response, limit: number, what: string): Promise<Buffer> {
+  const declared = Number(res.headers.get("content-length") ?? NaN);
+  if (Number.isFinite(declared) && declared > limit) {
+    await res.body?.cancel().catch(() => {});
+    throw new ShareApiError(`The share's ${what} is unexpectedly large (${declared} bytes).`);
+  }
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => {});
+      throw new ShareApiError(`The share's ${what} is unexpectedly large (over ${limit} bytes).`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks, total);
+}
+
 /** Download one presigned share artifact as text, un-gzipping it if needed. */
 async function downloadArtifact(url: string, what: string): Promise<string> {
-  let host: string;
+  let u: URL;
   try {
-    host = new URL(url).host;
+    u = new URL(url);
   } catch {
     throw new ShareApiError(`The share's ${what} link is not a URL.`);
   }
-  if (!isAllowedHost(host)) {
+  if (!isAllowedHost(u.host)) {
     throw new ShareApiError(
-      `Refusing to download the share's ${what} from ${host}: not in PLAUD_ALLOWED_HOSTS.`,
-      `If Plaud has moved its storage, add it deliberately:  PLAUD_ALLOWED_HOSTS=${config.allowedHosts.join(",")},${host}`,
+      `Refusing to download the share's ${what} from ${u.host}: not in PLAUD_ALLOWED_HOSTS.`,
+      `If Plaud has moved its storage, add it deliberately:  PLAUD_ALLOWED_HOSTS=${config.allowedHosts.join(",")},${u.host}`,
     );
   }
   // Presigned: no app headers, and none of ours should go to storage.
-  const res = await fetch(url, { signal: AbortSignal.timeout(config.requestTimeoutMs) });
+  // Redirects are refused, as in the pull downloader: fetch would otherwise
+  // follow them to a host the allowlist never saw.
+  let res: Response;
+  try {
+    res = await fetch(u, { redirect: "error", signal: AbortSignal.timeout(config.requestTimeoutMs) });
+  } catch {
+    throw new ShareApiError(`Could not download the share's ${what} (network error, timeout, or a redirect, which is refused).`);
+  }
   if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
     throw new ShareApiError(
       `HTTP ${res.status} downloading the share's ${what}.`,
       res.status === 403 ? "Its link may have expired; run the command again to get fresh ones." : undefined,
     );
   }
-  const bytes = Buffer.from(await res.arrayBuffer());
-  if (bytes.length > MAX_ARTIFACT_BYTES) throw new ShareApiError(`The share's ${what} is unexpectedly large (${bytes.length} bytes).`);
+  const bytes = await readCapped(res, MAX_ARTIFACT_BYTES, what);
   // Some artifacts are stored gzipped (…json.gz) and served without a
   // content-encoding header; fetch has already inflated the rest.
-  const raw = bytes[0] === 0x1f && bytes[1] === 0x8b ? gunzipSync(bytes, { maxOutputLength: MAX_ARTIFACT_BYTES }) : bytes;
+  let raw: Buffer = bytes;
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    try {
+      raw = gunzipSync(bytes, { maxOutputLength: MAX_ARTIFACT_BYTES });
+    } catch {
+      throw new ShareApiError(`The share's ${what} could not be decompressed (corrupt, or over ${MAX_ARTIFACT_BYTES} bytes).`);
+    }
+  }
   return raw.toString("utf8");
 }
 
@@ -257,11 +301,23 @@ export async function normalizeShareV4(body: ShareV4Body): Promise<ShareDetail> 
   const outline = findObject(body, "OUTLINE");
   const summary = findObject(body, "SUMMARY");
 
+  // Each artifact is fetched on its own: one expired or broken link must not
+  // cost the others, nor stop the audio being fetched afterwards.
+  const errors: string[] = [];
+  const keep = async <T>(p: Promise<T>): Promise<T | undefined> => {
+    try {
+      return await p;
+    } catch (e) {
+      if (!(e instanceof ShareApiError)) throw e;
+      errors.push(e.hint ? `${e.message} ${e.hint}` : e.message);
+      return undefined;
+    }
+  };
   const [trans, polish, topics, summaryText] = await Promise.all([
-    downloadJsonArray<Utterance>(transcript, "transcript"),
-    downloadJsonArray<Utterance>(polished, "polished transcript"),
-    downloadJsonArray<OutlineTopic>(outline, "outline"),
-    summary?.content_url ? downloadArtifact(summary.content_url, "summary") : Promise.resolve(undefined),
+    keep(downloadJsonArray<Utterance>(transcript, "transcript")),
+    keep(downloadJsonArray<Utterance>(polished, "polished transcript")),
+    keep(downloadJsonArray<OutlineTopic>(outline, "outline")),
+    summary?.content_url ? keep(downloadArtifact(summary.content_url, "summary")) : Promise.resolve(undefined),
   ]);
 
   return {
@@ -281,6 +337,7 @@ export async function normalizeShareV4(body: ShareV4Body): Promise<ShareDetail> 
       outline_result: topics,
       notes_list: summaryText?.trim() ? [{ data_type: "summary", data_title: "Summary", data_content: summaryText }] : undefined,
     },
+    ...(errors.length ? { artifact_errors: errors } : {}),
   };
 }
 

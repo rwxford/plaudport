@@ -229,25 +229,39 @@ export const config = {
  * request.
  */
 let deviceId: string | null = null;
+/** Whether `deviceId` came from PLAUD_DEVICE_ID (true) or was generated here (false). */
+let deviceIdConfigured = false;
 
 export function getDeviceId(): string {
   if (deviceId) return deviceId;
   const configured = unwrapValue(process.env.PLAUD_DEVICE_ID ?? "");
+  deviceIdConfigured = Boolean(configured);
   deviceId = configured || randomBytes(8).toString("hex");
   return deviceId;
 }
 
 /**
- * Adopt a newly-configured device id so the next request re-reads it from the
- * environment. The web UI calls this when it reloads credentials mid-run:
- * otherwise a refreshed Authorization header would ride alongside a stale
- * `x-device-id` from before the refresh. (The bearer itself is read per request.)
- * A generated device id is kept as-is — only an explicitly configured one is
- * adopted — so this never silently changes the device identity on each reload.
+ * Re-read the device id after a mid-run credential reload, so a refreshed
+ * Authorization header never rides alongside an `x-device-id` from the session
+ * it replaced. (The bearer itself is read per request.)
+ *
+ * - A newly configured id is adopted.
+ * - A configured id that has since been removed (say a manual `.env` bearer
+ *   without a device id took over from an expired Chrome session) is dropped,
+ *   and the next request generates a fresh one instead of reusing the old
+ *   session's id.
+ * - A generated id is kept while nothing is configured, so reloading never
+ *   changes the device identity for no reason.
  */
 export function refreshCachedCredentials(): void {
   const configured = unwrapValue(process.env.PLAUD_DEVICE_ID ?? "");
-  if (configured) deviceId = configured;
+  if (configured) {
+    deviceId = configured;
+    deviceIdConfigured = true;
+  } else if (deviceIdConfigured) {
+    deviceId = null;
+    deviceIdConfigured = false;
+  }
 }
 
 const CredentialsSchema = z.object({

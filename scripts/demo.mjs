@@ -113,6 +113,8 @@ async function main() {
 
   let audioLinkRequests = 0;
   let v4AccessRequests = 0;
+  let v4SummaryExpired = true;
+  let uploadCreates = 0;
   let port = 0;
   // Stand-in for the v4 upload flow (docs/UPLOAD-API.md).
   const uploaded = new Map();
@@ -133,7 +135,10 @@ async function main() {
         "/store/v4/outline.json": JSON.stringify(detail.data_file.outline_result),
         "/store/v4/summary.md": "## Summary\n\nA demo summary.\n",
       }[url.split("?")[0]];
-      if (url.startsWith("/store/v4/audio.mp3")) {
+      if (url.startsWith("/store/v4/summary-expired.md")) {
+        res.writeHead(403);
+        res.end("Request has expired");
+      } else if (url.startsWith("/store/v4/audio.mp3")) {
         res.writeHead(200, { "content-type": "audio/mpeg", "content-length": audio.length });
         res.end(audio);
       } else if (v4) {
@@ -143,8 +148,10 @@ async function main() {
         res.writeHead(404);
         res.end();
       }
-    } else if (url.includes("/access/") && url.includes("::v4-demo-token")) {
+    } else if (url.includes("/access/") && (url.includes("::v4-demo-token") || url.includes("::v4-partial-token"))) {
       v4AccessRequests++;
+      // The partial share's summary link has expired until the test "fixes" it.
+      const summary = url.includes("::v4-partial-token") && v4SummaryExpired ? "summary-expired.md" : "summary.md";
       const at = (name) => `http://127.0.0.1:${port}/store/v4/${name}`;
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
@@ -157,7 +164,7 @@ async function main() {
             { object_type: "AUDIO_TRANSCODED", mime_type: "audio/mpeg", content_url: at("audio.mp3?X-Amz-Signature=pretend") },
             { object_type: "TRANSCRIPT", language: "en", content_url: at("transcript.json.gz") },
             { object_type: "POLISHED_TRANSCRIPT", language: "en", content_url: at("polished_transcript.json.gz") },
-            { object_type: "SUMMARY", language: "en", content_url: at("summary.md") },
+            { object_type: "SUMMARY", language: "en", content_url: at(summary) },
             { object_type: "OUTLINE", language: "en", content_url: at("outline.json") },
           ],
         },
@@ -197,6 +204,7 @@ async function main() {
         const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
         res.writeHead(200, { "content-type": "application/json" });
         if (url.endsWith("/file-app/v4/upload/create")) {
+          uploadCreates++;
           const parts = Math.max(1, Math.ceil(body.file_size / (5 * 1024 * 1024)));
           res.end(JSON.stringify({
             status: 0,
@@ -367,6 +375,31 @@ async function main() {
   const extraCopy = await run(["src/importAudio.ts", "--from-share", shareDir, "--extra-copy"], importEnv);
   check(/Imported again/.test(extraCopy.out), "an --extra-copy import says it imported again");
   check(/was already in Plaud as f_demo-file-id/.test(extraCopy.out), "and names the copy that was already there");
+
+  // 6a. a v4 share with one expired artifact (Codex review of 19b1e55, #4):
+  // the rest is archived, the audio is still fetched, and the incomplete
+  // backup is not uploaded until a re-fetch completes it.
+  {
+    const partialId = SHARE_ID.replace(/0$/, "5");
+    const partialDir = join(DEMO_DIR, "shares", `${partialId}-demo-v4-meeting`);
+    const partial = await run(["src/shareFetch.ts", `${partialId}::v4-partial-token`], shareEnv);
+    check(partial.code === 0, "fetch:share kept going when one v4 artifact failed", partial.code === 0 ? undefined : partial.out.slice(-400));
+    check(/HTTP 403 downloading the share's summary/.test(partial.out), "and named the artifact that failed");
+    check(existsSync(join(partialDir, "transcript.txt")), "the transcript was still archived");
+    check(existsSync(join(partialDir, "audio.mp3")), "the audio was still downloaded");
+    const partialManifest = JSON.parse(readFileSync(join(partialDir, "manifest.json"), "utf8"));
+    check(partialManifest.artifactErrors?.length === 1, "the manifest records the incomplete backup");
+    const createsBefore = uploadCreates;
+    const refused = await run(["src/importAudio.ts", "--from-share", partialDir], importEnv);
+    const refusedOk = refused.code !== 0 && /backup of this share is incomplete/.test(refused.out);
+    check(refusedOk, "an incomplete backup is not imported", refusedOk ? undefined : refused.out.slice(-300));
+    check(uploadCreates === createsBefore, "and nothing was uploaded");
+    v4SummaryExpired = false;
+    const completed = await run(["src/shareFetch.ts", `${partialId}::v4-partial-token`], shareEnv);
+    const completedManifest = JSON.parse(readFileSync(join(partialDir, "manifest.json"), "utf8"));
+    check(completed.code === 0 && completedManifest.artifactErrors === undefined, "a clean re-fetch clears the error");
+    check(/Next: import it/.test(completed.out), "and offers the import again");
+  }
 
   // 6b. a recording downloaded from somewhere else (Gong hands out WAV or MP4)
   console.log("\nStep 5: importing a downloaded recording (a stand-in for a Gong WAV)…");

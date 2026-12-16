@@ -39,7 +39,7 @@ async function main() {
   console.log(`\nFetching share ${describeShare(ref)}\n`);
 
   try {
-    const { dir, manifest, audioError } = await archiveShare(ref, { force, log: (l) => console.log(l) });
+    const { dir, manifest, audioError, artifactErrors } = await archiveShare(ref, { force, log: (l) => console.log(l) });
 
     console.log(`\n  Title      ${manifest.title}`);
     console.log(`  Recorded   ${manifest.recordedAt?.replace("T", " ").slice(0, 16) ?? "unknown"}`);
@@ -59,10 +59,16 @@ async function main() {
       console.error("  The transcript and notes were still saved.");
     }
 
+    if (artifactErrors?.length) {
+      console.error("\n  Some of the share's text could not be downloaded:");
+      for (const e of artifactErrors) console.error(`    ${e}`);
+      console.error("  Everything else was saved. Run this again to complete the backup; it won't be imported until then.");
+    }
+
     console.log(`\nSaved to ${dir}`);
     for (const name of [...manifest.files, "manifest.json"]) console.log(`  ${name}`);
 
-    if (manifest.audio) {
+    if (manifest.audio && !artifactErrors?.length) {
       console.log(`\nNext: import it into your Plaud workspace:`);
       console.log(`  npm run import:audio -- --from-share ${dir}`);
       console.log(`\nOr by hand, from ${join(dir, "audio.mp3")}.`);

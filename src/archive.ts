@@ -22,6 +22,12 @@ export interface ImportRecord {
   /** The same id with the `of_` prefix Plaud's own APIs and MCP use. */
   importedFileIdPrefixed?: string;
   importedAt?: string;
+  /**
+   * Text artifacts the share listed but that could not be downloaded on the
+   * last fetch. Non-empty means the local backup is incomplete, and the
+   * importer refuses to upload until a re-fetch completes it.
+   */
+  artifactErrors?: string[];
 }
 
 export interface ShareManifest extends ImportRecord {
@@ -41,6 +47,8 @@ export interface ArchiveResult {
   manifest: ShareManifest;
   /** Set when the audio could not be fetched; the text side is still archived. */
   audioError?: string;
+  /** Text artifacts that failed to download; whatever was available is still archived. */
+  artifactErrors?: string[];
   audioReused: boolean;
 }
 
@@ -157,8 +165,10 @@ export async function archiveShare(ref: ShareRef, opts: { force?: boolean; log?:
     audio,
     counts,
     files,
+    // Always replaced, never inherited: a clean re-fetch clears the old errors.
+    artifactErrors: detail.artifact_errors?.length ? detail.artifact_errors : undefined,
   };
   writeFileSync(manifestPath(dir), JSON.stringify(manifest, null, 2));
 
-  return { dir, manifest, audioError, audioReused };
+  return { dir, manifest, audioError, artifactErrors: manifest.artifactErrors, audioReused };
 }

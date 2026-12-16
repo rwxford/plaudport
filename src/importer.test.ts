@@ -250,3 +250,20 @@ test("without an Imports folder the target is left to Plaud, not forced to root"
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// Codex review of 19b1e55, finding 4: the upload stays gated on a complete backup.
+test("an incomplete share backup is not uploaded", async () => {
+  const { importArchive } = await import("./importer.js");
+  const { dir, opts } = workdir();
+  const originalFetch = globalThis.fetch;
+  const { f, fetchImpl } = fakePlaud(dir, () => Response.json({ status: 0, data: { file_id: "f_fictionalrecording" } }));
+  globalThis.fetch = fetchImpl;
+  try {
+    writeFileSync(join(dir, "manifest.json"), JSON.stringify({ artifactErrors: ["HTTP 403 downloading the share's summary."] }));
+    await assert.rejects(importArchive(opts), /backup of this share is incomplete/);
+    assert.equal(f.creates, 0, "nothing was sent to Plaud");
+  } finally {
+    globalThis.fetch = originalFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
