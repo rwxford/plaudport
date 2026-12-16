@@ -189,25 +189,14 @@ test("a malformed request target returns 400 and keeps the server up", async () 
   }
 });
 
-test("refreshCachedCredentials re-reads the user token and adopts a configured device id", async () => {
-  const { requireUserToken, getDeviceId, refreshCachedCredentials } = await import("./config.js");
-  const savedTok = process.env.PLAUD_USER_TOKEN;
+test("refreshCachedCredentials adopts a newly configured device id", async () => {
+  const { getDeviceId, refreshCachedCredentials } = await import("./config.js");
   const savedDev = process.env.PLAUD_DEVICE_ID;
   try {
-    process.env.PLAUD_USER_TOKEN = "user-token-aaaa";
-    refreshCachedCredentials();
-    assert.equal(requireUserToken(), "user-token-aaaa");
-    // A later env change is NOT seen until the cache is refreshed…
-    process.env.PLAUD_USER_TOKEN = "user-token-bbbb";
-    assert.equal(requireUserToken(), "user-token-aaaa", "stays cached until refreshed");
-    refreshCachedCredentials();
-    assert.equal(requireUserToken(), "user-token-bbbb", "re-read after refresh");
-    // …and a newly-configured device id is adopted.
     process.env.PLAUD_DEVICE_ID = "device-configured-1234";
     refreshCachedCredentials();
     assert.equal(getDeviceId(), "device-configured-1234");
   } finally {
-    process.env.PLAUD_USER_TOKEN = savedTok;
     process.env.PLAUD_DEVICE_ID = savedDev;
     refreshCachedCredentials();
   }
@@ -389,11 +378,11 @@ test("a failed connection check gives recovery guidance without the upstream err
 });
 
 test("missing upload credentials fail the job without stopping the server", async () => {
-  const token = "abc123def456", saved = process.env.PLAUD_USER_TOKEN;
+  const token = "abc123def456", saved = process.env.PLAUD_AUTH;
   const server = mod.createServer(token, undefined, { envPath: noEnv });
   const port = await listen(server);
   try {
-    process.env.PLAUD_USER_TOKEN = "";
+    process.env.PLAUD_AUTH = "";
     const start = await fetch(`http://127.0.0.1:${port}/api/import`, { method: "POST", headers: { "x-plaudport-token": token, "content-type": "application/json" }, body: JSON.stringify({ links: "https://web.plaud.ai/s/pub_00000000-0000-4000-8000-000000000000::demotoken" }) });
     const { jobId } = await start.json() as { jobId: string };
     const events = await (await fetch(`http://127.0.0.1:${port}/api/jobs/${jobId}/events?t=${token}`)).text();
@@ -401,7 +390,7 @@ test("missing upload credentials fail the job without stopping the server", asyn
     assert.ok(events.includes('"stage":"failed"'));
     assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 200);
   } finally {
-    if (saved === undefined) delete process.env.PLAUD_USER_TOKEN; else process.env.PLAUD_USER_TOKEN = saved;
+    if (saved === undefined) delete process.env.PLAUD_AUTH; else process.env.PLAUD_AUTH = saved;
     server.close();
   }
 });

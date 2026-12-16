@@ -29,7 +29,7 @@ const sync = createSync(
 );
 
 // Listen to the allowed API host for diagnosis; credential capture remains
-// restricted to /file/ and requests from the Plaud web origin.
+// restricted to the file API (/file/ or /file-app/) and requests from the Plaud web origin.
 chrome.webRequest.onSendHeaders.addListener(details => {
   const observed = inspectRequest(details);
   if (!observed) return;

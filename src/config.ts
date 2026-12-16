@@ -222,13 +222,6 @@ export const config = {
 } as const;
 
 /**
- * The `x-pld-user` header value, which authenticates writes to your own Plaud
- * workspace. Demanded only by code that uploads, so every read-only tool keeps
- * working without it. Full account access — keep it in .env, never in the repo.
- */
-let cachedUserToken: string | null = null;
-
-/**
  * The `x-device-id` the Plaud web app sends. It is STABLE per browser session,
  * and a session token may well be bound to it — so a fresh random id on every
  * request is a good way to look like a different device each time. Configurable
@@ -236,41 +229,39 @@ let cachedUserToken: string | null = null;
  * request.
  */
 let deviceId: string | null = null;
+/** Whether `deviceId` came from PLAUD_DEVICE_ID (true) or was generated here (false). */
+let deviceIdConfigured = false;
 
 export function getDeviceId(): string {
   if (deviceId) return deviceId;
   const configured = unwrapValue(process.env.PLAUD_DEVICE_ID ?? "");
+  deviceIdConfigured = Boolean(configured);
   deviceId = configured || randomBytes(8).toString("hex");
   return deviceId;
 }
 
 /**
- * Drop the memoized user token (and adopt a newly-configured device id) so the
- * next request re-reads them from the environment. The web UI calls this when it
- * reloads credentials mid-run: otherwise a refreshed Authorization header would
- * ride alongside a stale `x-pld-user` / `x-device-id` from before the refresh.
- * A generated device id is kept as-is — only an explicitly configured one is
- * adopted — so this never silently changes the device identity on each reload.
+ * Re-read the device id after a mid-run credential reload, so a refreshed
+ * Authorization header never rides alongside an `x-device-id` from the session
+ * it replaced. (The bearer itself is read per request.)
+ *
+ * - A newly configured id is adopted.
+ * - A configured id that has since been removed (say a manual `.env` bearer
+ *   without a device id took over from an expired Chrome session) is dropped,
+ *   and the next request generates a fresh one instead of reusing the old
+ *   session's id.
+ * - A generated id is kept while nothing is configured, so reloading never
+ *   changes the device identity for no reason.
  */
 export function refreshCachedCredentials(): void {
-  cachedUserToken = null;
   const configured = unwrapValue(process.env.PLAUD_DEVICE_ID ?? "");
-  if (configured) deviceId = configured;
-}
-
-export function requireUserToken(): string {
-  if (cachedUserToken) return cachedUserToken;
-  const token = unwrapValue(process.env.PLAUD_USER_TOKEN ?? "");
-  if (token.length < 10) {
-    console.error(
-      "PLAUD_USER_TOKEN is not set.\n" +
-        "It is the `x-pld-user` header the Plaud web app sends when you are signed in.\n" +
-        "See docs/UPLOAD-API.md for how to capture it, then put it in .env (which is gitignored).",
-    );
-    process.exit(1);
+  if (configured) {
+    deviceId = configured;
+    deviceIdConfigured = true;
+  } else if (deviceIdConfigured) {
+    deviceId = null;
+    deviceIdConfigured = false;
   }
-  cachedUserToken = token;
-  return token;
 }
 
 const CredentialsSchema = z.object({

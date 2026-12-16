@@ -150,13 +150,21 @@ async function main() {
     console.log(`\n${position ? `${position} ` : ""}${ref.shareId}`);
 
     try {
-      const { dir, manifest, audioError } = await archiveShare(ref, { log: (l) => console.log(`   ${l.trim()}`) });
+      const { dir, manifest, audioError, artifactErrors } = await archiveShare(ref, { log: (l) => console.log(`   ${l.trim()}`) });
       console.log(`   ${manifest.title}`);
       console.log(`   ${humanDuration(manifest.durationMs ?? undefined)}, ${manifest.counts.utterances} utterances`);
 
+      if (artifactErrors?.length) {
+        for (const e of artifactErrors) console.log(`   MISSING: ${e}`);
+        // An upload was asked for and did not happen: that is a failure for the
+        // exit code, even though the partial backup is kept.
+        outcomes.push({ url, shareId: ref.shareId, title: manifest.title, status: fetchOnly ? "archived" : "failed",
+          detail: "backup incomplete (part of the share's text could not be downloaded); re-run to retry. Not imported." });
+        continue;
+      }
       if (audioError) {
         console.log(`   NO AUDIO: ${audioError}`);
-        outcomes.push({ url, shareId: ref.shareId, title: manifest.title, status: "archived", detail: audioError });
+        outcomes.push({ url, shareId: ref.shareId, title: manifest.title, status: fetchOnly ? "archived" : "failed", detail: `${audioError} Not imported.` });
         continue;
       }
       if (!manifest.audio) {

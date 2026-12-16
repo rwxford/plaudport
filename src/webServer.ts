@@ -6,7 +6,7 @@ import { parseLinkList } from "./linkList.js";
 import { readTokenExpiry } from "./jwt.js";
 import { reloadCredentialsFromEnvFile, unwrapValue } from "./env.js";
 import { parseShareUrl, ShareUrlError } from "./shareUrl.js";
-import { assertTokenUsable, requestUpload, UploadError } from "./uploadClient.js";
+import { assertTokenUsable, resolvePersonalWorkspace, UploadError } from "./uploadClient.js";
 import { ShareApiError } from "./shareClient.js";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -232,7 +232,7 @@ export async function runImport(jobs: Jobs, job: Job, req: ImportRequest, locks 
     reloadCredentialsFromEnvFile(envPath);
     refreshCachedCredentials();
     try {
-      if (!authStatus().set || authStatus().expired || unwrapValue(process.env.PLAUD_USER_TOKEN ?? "").length < 10) {
+      if (!authStatus().set || authStatus().expired) {
         throw new UploadError("Open Plaud in Chrome, sign in to your Personal workspace, then refresh the connection.");
       }
       assertTokenUsable();
@@ -268,13 +268,17 @@ export async function runImport(jobs: Jobs, job: Job, req: ImportRequest, locks 
       // Hold the share's lock across archive AND import, so a second job for the
       // same link can't interleave file writes or slip past the duplicate check.
       const outcome = await locks.run(ref.shareId, async (): Promise<Outcome> => {
-        const { dir, manifest, audioError } = await archiveShare(ref, { log: (l) => log(`   ${l.trim()}`) });
+        const { dir, manifest, audioError, artifactErrors } = await archiveShare(ref, { log: (l) => log(`   ${l.trim()}`) });
         job.backups.set(i, dir);
         const metadata = { index: i, title: manifest.title, recordedAt: manifest.recordedAt, duration: humanDuration(manifest.durationMs ?? undefined), hasBackup: true };
         jobs.update(job, { ...metadata, stage: "saved" });
         log(`   ${manifest.title}`);
         log(`   ${humanDuration(manifest.durationMs ?? undefined)}, ${manifest.counts.utterances} utterances`);
 
+        if (artifactErrors?.length) {
+          for (const e of artifactErrors) log(`   MISSING: ${e}`);
+          return { ...metadata, url, shareId: ref.shareId, status: "failed", detail: "Part of the share's text could not be downloaded; what was available is saved on this Mac. Retry to complete the backup. Nothing was imported to Plaud." };
+        }
         if (audioError || !manifest.audio) {
           log(`   NO AUDIO: ${audioError ?? "this share has none"}`);
           if (audioError) {
@@ -403,7 +407,7 @@ export function createServer(sessionToken: string, jobs = new Jobs(), opts: { en
           // Reflect a token refreshed since startup (npm run set:auth).
           reloadCredentialsFromEnvFile(envPath);
           refreshCachedCredentials();
-          sendJson(res, 200, { ...authStatus(), userTokenSet: unwrapValue(process.env.PLAUD_USER_TOKEN ?? "").length >= 10 });
+          sendJson(res, 200, authStatus());
           return;
         }
 
@@ -411,13 +415,13 @@ export function createServer(sessionToken: string, jobs = new Jobs(), opts: { en
           reloadCredentialsFromEnvFile(envPath);
           refreshCachedCredentials();
           const state = authStatus();
-          if (!state.set || state.expired || unwrapValue(process.env.PLAUD_USER_TOKEN ?? "").length < 10) {
+          if (!state.set || state.expired) {
             sendJson(res, 409, { verified: false, error: "Open Plaud in Chrome, sign in to Personal, reload Plaud, then check again." });
             return;
           }
           try {
-            // A discarded upload target creates no recording, just as check:auth does.
-            await (opts.checkConnection ?? (() => requestUpload(1_048_576)))();
+            // Read-only: lists workspaces and finds Personal, just as check:auth does.
+            await (opts.checkConnection ?? resolvePersonalWorkspace)();
             sendJson(res, 200, { verified: true, ...state });
           } catch {
             sendJson(res, 502, { verified: false, error: "Plaud could not verify this connection. Reload your signed-in Personal workspace and try again. If it still fails, check your internet connection." });

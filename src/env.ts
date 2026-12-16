@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { readTokenExpiry } from "./jwt.js";
 
 /**
  * Minimal .env loading.
@@ -58,16 +59,56 @@ export function unwrapValue(value: string): string {
   return v;
 }
 
+/**
+ * Whether the Chrome store's credentials should win over `.env`'s.
+ * Normally yes: the extension keeps them current. But when the extension has
+ * stopped capturing (Plaud changed its web API in 2026-12), its last bearer
+ * expires and would shadow a fresh one set by hand with `npm run set:auth`. An
+ * expired Chrome bearer therefore yields to an unexpired local one; the three
+ * keys move together so a bearer never rides with another session's device id.
+ */
+export function chromeCredentialsWin(local: Record<string, string>, chrome: Record<string, string>, now = Date.now()): boolean {
+  if (!chrome.PLAUD_AUTH) return true;
+  const chromeExpiry = readTokenExpiry(unwrapValue(chrome.PLAUD_AUTH), now);
+  if (!chromeExpiry?.expired) return true;
+  const localExpiry = local.PLAUD_AUTH ? readTokenExpiry(unwrapValue(local.PLAUD_AUTH), now) : null;
+  return !(localExpiry && !localExpiry.expired);
+}
+
+const SESSION_KEYS = ["PLAUD_AUTH", "PLAUD_USER_TOKEN", "PLAUD_DEVICE_ID"] as const;
+
+/**
+ * The one place that decides which file's session credentials are used. The
+ * bearer and device id always come from the same source: when Chrome's win,
+ * each non-empty Chrome value replaces the local one; when `.env`'s win, the
+ * local values are used and nothing is borrowed from Chrome. Startup
+ * (`loadEnvFile`) and mid-run refresh (`reloadCredentialsFromEnvFile`) both
+ * call this, so they cannot pair credentials differently.
+ */
+export function selectSessionCredentials(
+  local: Record<string, string>,
+  chrome: Record<string, string>,
+  now = Date.now(),
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const chromeWins = chromeCredentialsWin(local, chrome, now);
+  for (const key of SESSION_KEYS) {
+    const value = chromeWins ? chrome[key] || local[key] : local[key];
+    if (value) out[key] = value;
+  }
+  return out;
+}
+
 /** Current Chrome credentials override stale local copies; explicit shell values win. */
 export function mergeEnvironment(
   explicit: Record<string, string | undefined>,
   local: Record<string, string>,
   chrome: Record<string, string>,
+  now = Date.now(),
 ): Record<string, string> {
-  const merged = { ...local };
-  for (const key of ["PLAUD_AUTH", "PLAUD_USER_TOKEN", "PLAUD_DEVICE_ID"]) {
-    if (chrome[key]) merged[key] = chrome[key]!;
-  }
+  const merged: Record<string, string> = { ...local };
+  for (const key of SESSION_KEYS) delete merged[key];
+  Object.assign(merged, selectSessionCredentials(local, chrome, now));
   for (const [key, value] of Object.entries(explicit)) {
     if (value !== undefined && value !== "") merged[key] = value;
   }
@@ -109,8 +150,15 @@ export function reloadCredentialsFromEnvFile(path = ".env"): void {
     process.platform === "darwin" && path === ".env"
       ? readSettings(join(homedir(), "Library/Application Support/PlaudPort/chrome-auth.env"))
       : {};
+  const selected = selectSessionCredentials(local, chrome);
   for (const key of CREDENTIAL_KEYS) {
-    const next = chrome[key] || local[key]; // Chrome wins; empty/absent is ignored
+    // Same selection as startup; empty/absent is ignored so a live value is never wiped.
+    const next = key === "PLAUD_COOKIE" ? local[key] : selected[key];
     if (next) process.env[key] = next;
+    // ...except a value that came from the file that just lost: it must not
+    // ride along with the winner's bearer. A shell export is left alone.
+    else if (key !== "PLAUD_COOKIE" && process.env[key] && (process.env[key] === chrome[key] || process.env[key] === local[key])) {
+      delete process.env[key];
+    }
   }
 }

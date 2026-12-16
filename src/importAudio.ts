@@ -31,7 +31,7 @@ function arg(name: string): string | undefined {
 function isOptionValue(value: string): boolean {
   const i = process.argv.indexOf(value);
   const prev = i > 0 ? process.argv[i - 1] : undefined;
-  return prev === "--title" || prev === "--start-time" || prev === "--from-share" || prev === "--session-id";
+  return prev === "--title" || prev === "--start-time" || prev === "--from-share";
 }
 
 function resolveInput(): { audioPath: string; title: string; startTime: number; shareDir?: string } {
@@ -86,14 +86,9 @@ async function main() {
   const dryRun = process.argv.includes("--dry-run");
   // --force is accepted as a synonym because that is what people reach for.
   const extraCopy = process.argv.includes("--extra-copy") || process.argv.includes("--force");
-  const sessionId = Number(arg("--session-id") ?? 0);
 
   if (!Number.isFinite(startTime)) {
     console.error("--start-time must be an ISO date, e.g. 2026-09-14T16:18:00Z");
-    process.exit(1);
-  }
-  if (!Number.isInteger(sessionId)) {
-    console.error("--session-id must be a whole number.");
     process.exit(1);
   }
 
@@ -116,7 +111,6 @@ async function main() {
       startTime,
       shareDir,
       extraCopy,
-      sessionId,
       log: (line) => console.log(line),
     });
 

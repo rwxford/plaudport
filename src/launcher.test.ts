@@ -12,6 +12,9 @@ const launcher = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "pla
 // and is run from an unrelated folder, so a bare `--import tsx` can't resolve.
 function runFrom(cwd: string, ...args: string[]) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("PLAUD_")));
+  // Isolate from the developer's real Chrome credential store under ~/Library:
+  // it would override this test's .env and send a real bearer to Plaud.
+  env.HOME = cwd;
   return spawnSync(process.execPath, [launcher, ...args], { cwd, env, encoding: "utf8" });
 }
 

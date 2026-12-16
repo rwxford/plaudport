@@ -1,16 +1,26 @@
-// Only these three headers leave Chrome, over a native pipe to the local helper.
+// Only these headers leave Chrome, over a native pipe to the local helper.
 // Request URLs, cookies, bodies, recordings and transcripts are never forwarded.
+//
+// Plaud's web app moved its file API from /file/ to /file-app/v4/ and stopped
+// sending `x-pld-user` (observed 2026-12-15). Both shapes are accepted: the
+// bearer and device id are required, `x-pld-user` is forwarded only if present.
+export const FILE_API_PREFIXES = ['/file/', '/file-app/'];
+
+export function isFileApi(pathname) {
+  return FILE_API_PREFIXES.some(prefix => pathname.startsWith(prefix));
+}
+
 export function captureCredentials(details) {
   if (details.initiator !== 'https://web.plaud.ai' || details.tabId < 0) return null;
   let url;
   try { url = new URL(details.url); } catch { return null; }
-  if (url.origin !== 'https://api.plaud.ai' || !url.pathname.startsWith('/file/')) return null;
+  if (url.origin !== 'https://api.plaud.ai' || !isFileApi(url.pathname)) return null;
   const headers = new Map((details.requestHeaders ?? []).map(h => [h.name.toLowerCase(), h.value]));
   const auth = headers.get('authorization');
   const userToken = headers.get('x-pld-user');
   const deviceId = headers.get('x-device-id');
-  if (!auth || !userToken || !deviceId) return null;
-  return { type: 'credentials', auth, userToken, deviceId };
+  if (!auth || !deviceId) return null;
+  return userToken ? { type: 'credentials', auth, userToken, deviceId } : { type: 'credentials', auth, deviceId };
 }
 
 // Coalesce bursts and serialize native processes. Only remember a credential
@@ -52,8 +62,9 @@ export function inspectRequest(details) {
   const names = new Set((details.requestHeaders ?? []).filter(h => !!h.value).map(h => h.name.toLowerCase()));
   return {
     fromPlaud: details.initiator === 'https://web.plaud.ai' && details.tabId >= 0,
-    fileApi: url.pathname.startsWith('/file/'),
-    headers: Object.fromEntries(['authorization', 'x-pld-user', 'x-device-id'].map(name => [name, names.has(name)])),
+    fileApi: isFileApi(url.pathname),
+    // x-pld-user is optional since Plaud's v4 web app; it is not reported as missing.
+    headers: Object.fromEntries(['authorization', 'x-device-id'].map(name => [name, names.has(name)])),
   };
 }
 

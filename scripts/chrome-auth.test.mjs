@@ -33,6 +33,28 @@ test('captures only complete Plaud file requests initiated by the web app', () =
   }
 });
 
+test('captures Plaud v4 file-app requests that carry no x-pld-user', () => {
+  const c = fixture();
+  const details = { initiator: 'https://web.plaud.ai', tabId: 1, url: 'https://api.plaud.ai/file-app/v4/recordings/all?page_size=300',
+    requestHeaders: [{name:'Authorization',value:c.auth},{name:'X-Device-Id',value:c.deviceId},
+      {name:'X-Scope-Id',value:'ws_fixture'},{name:'X-Scope-Type',value:'workspace'},{name:'Cookie',value:'do-not-copy'}] };
+  assert.deepEqual(captureCredentials(details), { type: 'credentials', auth: c.auth, deviceId: c.deviceId });
+  // Still refused without the bearer or device id, or outside the file API.
+  assert.equal(captureCredentials({...details, requestHeaders: details.requestHeaders.slice(1)}), null);
+  assert.equal(captureCredentials({...details, requestHeaders: [details.requestHeaders[0]]}), null);
+  assert.equal(captureCredentials({...details, url: 'https://api.plaud.ai/user-app/profile/workspace/me'}), null);
+  assert.equal(captureCredentials({...details, url: 'https://api.plaud.ai/file-appx/v4/recordings/all'}), null);
+});
+
+test('a credential set without x-pld-user validates and leaves the stored user token alone', () => {
+  const { userToken, ...c } = fixture();
+  const { values } = validateCredentials(c);
+  assert.deepEqual(Object.keys(values).sort(), ['PLAUD_AUTH', 'PLAUD_DEVICE_ID']);
+  const after = mergeCredentials('PLAUD_USER_TOKEN=kept\n', values);
+  assert.match(after, /^PLAUD_USER_TOKEN=kept$/m);
+  assert.throws(() => validateCredentials({ ...c, userToken: 'short' }));
+});
+
 test('coalesces requests, retries failures and saves changed credentials', async () => {
   let sent = 0;
   let finish;
@@ -150,7 +172,8 @@ test('diagnostics expose presence only, never headers or request identifiers', (
   const c = fixture();
   const result = inspectRequest({url:'https://api.plaud.ai/file/welcome?private=value',initiator:'https://web.plaud.ai',tabId:1,
     requestHeaders:[{name:'Authorization',value:c.auth},{name:'Cookie',value:'private-cookie'}]});
-  assert.deepEqual(result,{fromPlaud:true,fileApi:true,headers:{authorization:true,'x-pld-user':false,'x-device-id':false}});
+  assert.deepEqual(result,{fromPlaud:true,fileApi:true,headers:{authorization:true,'x-device-id':false}});
+  assert.equal(inspectRequest({url:'https://api.plaud.ai/file-app/v4/recordings/all',initiator:'https://web.plaud.ai',tabId:1}).fileApi,true);
   assert.equal(inspectRequest({url:'https://evil.example/file/welcome'}),null);
   assert.ok(!JSON.stringify(result).includes(c.auth));
 });

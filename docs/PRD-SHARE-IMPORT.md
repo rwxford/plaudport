@@ -128,6 +128,25 @@ refresh endpoint that has not been captured — see `docs/UPLOAD-API.md`.
   confirm), keeping the original title and recording date. Confirmed through the
   official MCP: the recording exists with the right title, dated 2026-09-14 as
   the meeting was, checksum matching the local copy.
+- **S2b — Plaud v4 upload (2026-12-15).** Plaud rebuilt its web API: the file
+  API moved to `/file-app/v4/`, `x-pld-user` disappeared, and every call is
+  scoped to a workspace by `x-scope-id`. `import:audio` now runs
+  `upload/create` → PUT parts → `upload/merge-part` → `upload/confirm-audio-web`
+  and scopes every call to the **Personal** workspace named by the bearer (a
+  v4 workspace token, `wtype "0"`), confirmed by Plaud's `workspace/me` before
+  each import; a team-workspace or unnamed bearer is refused, so a recording
+  can never land in a team workspace because of whichever tab was open.
+  `--extra-copy` sends `conflict_strategy: keep_both`; by default a title
+  clash is refused. The Chrome extension
+  captures from `/file-app/` and no longer requires `x-pld-user`. v4 returns no
+  MD5, so criterion 3's checksum comparison is no longer printed; MCP
+  verification is unchanged. Automated tests and the fake-Plaud self-test pass;
+  **live re-verification of criteria 2 and 3 on v4 is pending** (owner, on the
+  first real import). Shapes: `docs/UPLOAD-API.md`.
+  v4 shares list each artifact as its own presigned object. One that fails to
+  download no longer stops the archive: the rest and the audio are saved, the
+  failure is recorded, and the upload waits for a re-fetch that completes the
+  backup (`docs/SHARE-API.md`).
 - **S3 — Attach + verify.** ✅ Verification via the official MCP works.
   **Attaching the original transcript is still open, and still worth doing.**
   An imported recording arrives as audio only; transcription is owner-initiated

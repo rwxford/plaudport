@@ -22,6 +22,12 @@ export interface ImportRecord {
   /** The same id with the `of_` prefix Plaud's own APIs and MCP use. */
   importedFileIdPrefixed?: string;
   importedAt?: string;
+  /**
+   * Text artifacts the share listed but that could not be downloaded on the
+   * last fetch. Non-empty means the local backup is incomplete, and the
+   * importer refuses to upload until a re-fetch completes it.
+   */
+  artifactErrors?: string[];
 }
 
 export interface ShareManifest extends ImportRecord {
@@ -41,6 +47,8 @@ export interface ArchiveResult {
   manifest: ShareManifest;
   /** Set when the audio could not be fetched; the text side is still archived. */
   audioError?: string;
+  /** Text artifacts that failed to download; whatever was available is still archived. */
+  artifactErrors?: string[];
   audioReused: boolean;
 }
 
@@ -61,6 +69,43 @@ export function readManifest<T extends ImportRecord = ShareManifest>(dir: string
   }
 }
 
+/**
+ * For each text artifact that failed to download this time, carry over the copy
+ * in the previous `detail.json`, if there is one. Mutates `detail` and returns
+ * the errors still unresolved (artifacts with no earlier copy).
+ */
+function keepPreviousArtifacts(detail: ShareDetail, dir: string, log: Logger): string[] {
+  const failed = detail.artifact_failed ?? [];
+  const errors = detail.artifact_errors ?? [];
+  if (!failed.length) return [...errors];
+  let before: ShareDetail["data_file"];
+  try {
+    before = (JSON.parse(readFileSync(join(dir, "detail.json"), "utf8")) as ShareDetail).data_file;
+  } catch {
+    before = undefined; // no earlier fetch, or unreadable: nothing to keep
+  }
+  const unresolved: string[] = [];
+  const stillFailed: typeof failed = [];
+  failed.forEach((field, i) => {
+    const old = before?.[field];
+    if (Array.isArray(old) && old.length) {
+      (detail.data_file ??= {})[field] = old as never;
+      log(`  ${errors[i] ?? `The ${field} could not be refreshed.`} Kept the copy saved earlier.`);
+    } else {
+      stillFailed.push(field);
+      if (errors[i]) unresolved.push(errors[i]);
+    }
+  });
+  if (stillFailed.length) {
+    detail.artifact_failed = stillFailed;
+    detail.artifact_errors = unresolved;
+  } else {
+    delete detail.artifact_failed;
+    delete detail.artifact_errors;
+  }
+  return unresolved;
+}
+
 function writeIfPresent(dir: string, name: string, content: string, files: string[]) {
   if (!content.trim()) return;
   writeFileSync(join(dir, name), content);
@@ -77,14 +122,7 @@ export async function archiveShare(ref: ShareRef, opts: { force?: boolean; log?:
   const log = opts.log ?? noop;
 
   const detail: ShareDetail = await fetchShareDetail(ref);
-  const f = detail.data_file ?? {};
-  const title = f.filename?.trim() || "Untitled recording";
-  const counts = {
-    utterances: f.trans_result?.length ?? 0,
-    polishedUtterances: f.transaction_polish?.length ?? 0,
-    outlineTopics: f.outline_result?.length ?? 0,
-    notes: f.notes_list?.length ?? 0,
-  };
+  const title = detail.data_file?.filename?.trim() || "Untitled recording";
 
   const shares = join(config.dataDir, "shares");
   mkdirSync(shares, { recursive: true });
@@ -95,6 +133,18 @@ export async function archiveShare(ref: ShareRef, opts: { force?: boolean; log?:
     .find(entry => readManifest(join(shares, entry.name))?.shareId === ref.shareId);
   const dir = join(shares, existing?.name ?? `${ref.shareId}-${slugify(title)}`);
   mkdirSync(dir, { recursive: true });
+
+  // An artifact whose refresh failed keeps the last good copy from a previous
+  // fetch, rather than being overwritten with nothing. Only artifacts with no
+  // earlier copy count as missing.
+  const artifactErrors = keepPreviousArtifacts(detail, dir, log);
+  const f = detail.data_file ?? {};
+  const counts = {
+    utterances: f.trans_result?.length ?? 0,
+    polishedUtterances: f.transaction_polish?.length ?? 0,
+    outlineTopics: f.outline_result?.length ?? 0,
+    notes: f.notes_list?.length ?? 0,
+  };
 
   const files: string[] = [];
   writeFileSync(join(dir, "detail.json"), JSON.stringify(detail, null, 2));
@@ -157,8 +207,10 @@ export async function archiveShare(ref: ShareRef, opts: { force?: boolean; log?:
     audio,
     counts,
     files,
+    // Always replaced, never inherited: a clean re-fetch clears the old errors.
+    artifactErrors: artifactErrors.length ? artifactErrors : undefined,
   };
   writeFileSync(manifestPath(dir), JSON.stringify(manifest, null, 2));
 
-  return { dir, manifest, audioError, audioReused };
+  return { dir, manifest, audioError, artifactErrors: manifest.artifactErrors, audioReused };
 }
