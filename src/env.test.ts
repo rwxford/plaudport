@@ -1,4 +1,4 @@
-import { parseEnv, unwrapValue, mergeEnvironment, chromeCredentialsWin } from "./env.js";
+import { parseEnv, unwrapValue, mergeEnvironment, chromeCredentialsWin, selectSessionCredentials } from "./env.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -77,4 +77,17 @@ test("an expired Chrome bearer yields to an unexpired one set by hand in .env", 
   assert.equal(chromeCredentialsWin(local, { ...chrome, PLAUD_AUTH: `Bearer ${future}` }, now), true);
   assert.equal(chromeCredentialsWin({ PLAUD_AUTH: past }, chrome, now), true);
   assert.equal(chromeCredentialsWin({}, chrome, now), true);
+});
+
+test("startup and refresh pair the bearer and device id from the same source (Codex #4)", () => {
+  const now = Date.parse("2026-12-15T12:00:00Z");
+  const past = jwt(now / 1000 - 3600), future = jwt(now / 1000 + 3600);
+  // set:auth wrote a fresh bearer to .env but no device id; Chrome's bearer expired.
+  const local = { PLAUD_AUTH: future };
+  const chrome = { PLAUD_AUTH: past, PLAUD_DEVICE_ID: "chrome-device" };
+  const selected = selectSessionCredentials(local, chrome, now);
+  assert.deepEqual(selected, { PLAUD_AUTH: future }, "no Chrome device id borrowed for the local bearer");
+  const merged = mergeEnvironment({}, local, chrome, now);
+  assert.equal(merged.PLAUD_AUTH, future);
+  assert.equal(merged.PLAUD_DEVICE_ID, undefined);
 });

@@ -5,18 +5,15 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 // All requests are intercepted; no real credentials or Plaud endpoints are used.
-const payload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url");
-process.env.PLAUD_AUTH = `fictional.${payload}.signature`;
+const PERSONAL = "ws_fictionalPersonal";
+/** A fictional unsigned workspace token; only exp/wid/wtype matter here. */
+const bearer = (claims: Record<string, unknown>) =>
+  `e30.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600, ...claims })).toString("base64url")}.signature`;
+process.env.PLAUD_AUTH = bearer({ wid: PERSONAL, wtype: "0" });
 process.env.PLAUD_DEVICE_ID = "fictional-device";
 delete process.env.PLAUD_USER_TOKEN;
 delete process.env.PLAUD_COOKIE;
 
-const PERSONAL = "ws_fictionalPersonal";
-const TEAM = "ws_fictionalTeam";
-const WORKSPACES = [
-  { workspace_id: TEAM, workspace_type: "1", status: "inactive" },
-  { workspace_id: PERSONAL, workspace_type: "0", status: "active" },
-];
 
 interface Fixture {
   confirms: number;
@@ -24,30 +21,34 @@ interface Fixture {
   refreshes: number;
   scopes: Set<string | null>;
   confirmBody?: Record<string, unknown>;
+  puts?: number;
   mergeBody?: { parts?: unknown[] };
 }
 
 /** A stand-in for Plaud v4. `onConfirm` decides the confirm-audio-web reply. */
-function fakePlaud(dir: string, onConfirm: () => Response | Promise<Response>, opts: { expireFirstPart?: boolean } = {}) {
+function fakePlaud(dir: string, onConfirm: () => Response | Promise<Response>, opts: { expireFirstPart?: boolean; partUrls?: number } = {}) {
   const f: Fixture = { confirms: 0, creates: 0, refreshes: 0, scopes: new Set() };
   let expired = opts.expireFirstPart ?? false;
   const fetchImpl = async (input: unknown, init?: RequestInit) => {
     const url = String(input);
     const headers = new Headers(init?.headers);
     const body = init?.body && typeof init.body === "string" ? JSON.parse(init.body) : undefined;
-    if (url.endsWith("/team-app/workspaces/list")) {
+    if (url.endsWith("/user-app/profile/workspace/me")) {
       assert.ok(headers.get("authorization")?.startsWith("Bearer "));
       assert.equal(headers.get("x-pld-user"), null, "x-pld-user is no longer sent");
-      return Response.json({ status: 0, data: { workspaces: WORKSPACES } });
+      return Response.json({ status: 0, data: { basic: { workspace_id: headers.get("x-scope-id") } } });
     }
     if (url.includes("/file-app/v4/upload/")) f.scopes.add(headers.get("x-scope-id"));
     if (url.endsWith("/file-app/v4/upload/create")) {
       f.creates++;
       assert.equal(headers.get("x-scope-type"), "workspace");
       assert.equal(body.file_name, "Fictional meeting", "sent without its extension");
-      return Response.json({ status: 0, data: { upload_id: "fictional-upload", part_urls: ["https://api.plaud.ai/fictional-storage/1"], total_chunks: 1 } });
+      const n = opts.partUrls ?? 1;
+      return Response.json({ status: 0, data: { upload_id: "fictional-upload",
+        part_urls: Array.from({ length: n }, (_, i) => `https://api.plaud.ai/fictional-storage/${i + 1}`), total_chunks: n } });
     }
     if (url.includes("fictional-storage")) {
+      f.puts = (f.puts ?? 0) + 1;
       if (expired && url.endsWith("/1")) { expired = false; return new Response("Request has expired", { status: 403 }); }
       return new Response(null, { headers: { etag: '"fictional-etag"' } });
     }
@@ -160,14 +161,60 @@ test("an expired part URL is re-issued once and the upload continues", async () 
   }
 });
 
-test("the Personal workspace must be unambiguous, or nothing is uploaded", async () => {
-  const { pickPersonalWorkspace } = await import("./uploadClient.js");
-  assert.equal(pickPersonalWorkspace(WORKSPACES), PERSONAL);
-  assert.equal(pickPersonalWorkspace([{ workspace_id: PERSONAL, workspace_type: 0, status: "active" }]), PERSONAL, "numeric type accepted");
-  assert.throws(() => pickPersonalWorkspace([WORKSPACES[0]!]), /did not list an active Personal workspace/);
-  assert.throws(() => pickPersonalWorkspace([{ ...WORKSPACES[1]!, status: "inactive" }]), /did not list/);
-  assert.throws(() => pickPersonalWorkspace([WORKSPACES[1]!, { ...WORKSPACES[1]!, workspace_id: "ws_other" }]), /refusing to guess/);
-  assert.throws(() => pickPersonalWorkspace(undefined), /did not list/);
+test("the upload scope is the bearer's own Personal workspace, or nothing is uploaded (Codex #1)", async () => {
+  const { personalScopeFromBearer } = await import("./uploadClient.js");
+  assert.equal(personalScopeFromBearer(`Bearer ${bearer({ wid: PERSONAL, wtype: "0" })}`), PERSONAL);
+  assert.equal(personalScopeFromBearer(bearer({ wid: PERSONAL, wtype: 0 })), PERSONAL, "numeric type accepted");
+  assert.throws(() => personalScopeFromBearer(bearer({ wid: "ws_fictionalTeam", wtype: "1" })), /team workspace/);
+  for (const wid of ["", "   ", undefined, "not-a-workspace", 42]) {
+    assert.throws(() => personalScopeFromBearer(bearer({ wid, wtype: "0" })), /does not name a workspace/);
+  }
+  assert.throws(() => personalScopeFromBearer("not-a-jwt"), /does not name a workspace/);
+});
+
+test("Plaud must confirm the bearer's workspace before any upload", async () => {
+  const { resolvePersonalWorkspace } = await import("./uploadClient.js");
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => Response.json({ status: 0, data: { basic: { workspace_id: "ws_somethingElse" } } })) as typeof fetch;
+  try {
+    await assert.rejects(resolvePersonalWorkspace(), /did not confirm/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("too few part URLs are refused before any bytes are sent (Codex #2)", async () => {
+  const { importArchive } = await import("./importer.js");
+  const { dir, opts } = workdir();
+  writeFileSync(opts.audioPath, Buffer.alloc(6 * 1024 * 1024, 1)); // needs two 5 MiB parts
+  const originalFetch = globalThis.fetch;
+  const { f, fetchImpl } = fakePlaud(dir, () => Response.json({ status: 0, data: { file_id: "f_fictionalrecording" } }), { partUrls: 1 });
+  globalThis.fetch = fetchImpl;
+  try {
+    await assert.rejects(importArchive(opts), /splits into|parts/);
+    assert.equal(f.puts ?? 0, 0, "nothing uploaded");
+    assert.equal(f.confirms, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an explicit extra copy asks Plaud to keep both on a title clash; the default does not (Codex #3)", async () => {
+  const { importArchive } = await import("./importer.js");
+  const { dir, opts } = workdir();
+  const originalFetch = globalThis.fetch;
+  const { f, fetchImpl } = fakePlaud(dir, () => Response.json({ status: 0, data: { file_id: "f_fictionalrecording" } }));
+  globalThis.fetch = fetchImpl;
+  try {
+    await importArchive(opts);
+    assert.equal(f.confirmBody?.conflict_strategy, undefined);
+    await importArchive({ ...opts, extraCopy: true });
+    assert.equal(f.confirmBody?.conflict_strategy, "keep_both");
+  } finally {
+    globalThis.fetch = originalFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("new file ids are f_ + a UUIDv7 in hex, time-ordered like the web app's", async () => {

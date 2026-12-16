@@ -7,7 +7,7 @@ import { randomBytes, randomUUID } from "node:crypto";
  * Client for Plaud's audio upload flow (web app v4, observed 2026-12-15).
  * See docs/UPLOAD-API.md. All endpoint knowledge lives here (NFR4).
  *
- *   0. GET  /team-app/workspaces/list             -> pick the Personal workspace
+ *   0. GET  /user-app/profile/workspace/me        -> confirm the bearer's Personal workspace
  *   1. POST /file-app/v4/upload/create            -> part URLs + upload_id
  *   2. PUT  each part to S3                       -> an ETag per part
  *      (POST /file-app/v4/upload/refresh-url re-issues an expired part URL)
@@ -16,8 +16,9 @@ import { randomBytes, randomUUID } from "node:crypto";
  *
  * Authenticated by the Authorization bearer plus x-device-id. Every call in
  * 1–4 is scoped to one workspace by `x-scope-type: workspace` + `x-scope-id`;
- * that scope is what decides where the recording lands, so it is resolved from
- * Plaud's own workspace list and never taken from whatever tab was open.
+ * that scope is what decides where the recording lands, so it is taken from the
+ * bearer (a workspace token naming its workspace), required to be Personal, and
+ * confirmed by Plaud — never taken from whatever tab was open.
  *
  * The pre-v4 flow (/file/get_upload_presigned_url, merge_multipart,
  * confirm_upload, authenticated by `x-pld-user`) is gone from the web app.
@@ -70,13 +71,6 @@ export interface ConfirmedFile {
   task_status?: number;
 }
 
-export interface Workspace {
-  workspace_id?: string;
-  workspace_type?: string | number;
-  status?: string;
-  name?: string;
-}
-
 export class UploadError extends Error {
   constructor(
     message: string,
@@ -127,26 +121,44 @@ export function newFileId(now = Date.now(), random: Buffer = randomBytes(10)): s
 }
 
 /**
- * The Personal workspace from Plaud's workspace list: the one active workspace
- * of type 0. Type 1 is a team workspace. Anything ambiguous is refused, because
- * this choice decides who can see an imported customer recording (PRD O6).
- * Evidence for "type 0 is Personal": the owner's account lists one type-0
- * workspace (one member, the one the web app uploads into from Personal) and
- * one type-1 team workspace — observed 2026-12-15, see docs/UPLOAD-API.md.
+ * The Personal workspace the bearer was issued for. A v4 bearer is a
+ * workspace token: its payload names the workspace (`wid`) and its type
+ * (`wtype`). Type "0" is Personal, "1" a team workspace (the same values as
+ * `workspace_type` in Plaud's workspace list; observed 2026-12-15). The upload
+ * scope is taken from here, never from whichever tab was open, and anything
+ * other than a non-blank Personal id is refused, because this decides who can
+ * see an imported customer recording (PRD O6).
  */
-export function pickPersonalWorkspace(workspaces: Workspace[] | undefined): string {
-  const personal = (workspaces ?? []).filter(
-    (w) => String(w.workspace_type) === "0" && w.status === "active" && typeof w.workspace_id === "string",
-  );
-  if (personal.length !== 1) {
+export function personalScopeFromBearer(auth: string): string {
+  let claims: { wid?: unknown; wtype?: unknown } = {};
+  try {
+    const payload = auth.replace(/^bearer\s+/i, "").trim().split(".")[1] ?? "";
+    claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+  } catch {
+    // fall through to the refusal below
+  }
+  const wid = typeof claims.wid === "string" ? claims.wid.trim() : "";
+  if (!/^ws_[A-Za-z0-9]+$/.test(wid)) {
     throw new UploadError(
-      personal.length === 0
-        ? "Plaud did not list an active Personal workspace for this account."
-        : `Plaud listed ${personal.length} active Personal workspaces; refusing to guess which one to import into.`,
-      "Nothing was uploaded. Open web.plaud.ai, check your workspaces, and report the counts (not the ids).",
+      "This Plaud login does not name a workspace, so there is no safe place to import into.",
+      "Nothing was uploaded. Reload your Personal workspace at web.plaud.ai so the extension saves a current login.",
     );
   }
-  return personal[0]!.workspace_id!;
+  if (String(claims.wtype) !== "0") {
+    throw new UploadError(
+      "This Plaud login belongs to a team workspace, not Personal.",
+      "Nothing was uploaded. In Plaud, switch to your Personal workspace and reload the page, then try again.",
+    );
+  }
+  return wid;
+}
+
+/** A scope id every upload call must carry; refuses rather than send unscoped. */
+function requireScope(scopeId: string): string {
+  if (typeof scopeId !== "string" || !/^ws_[A-Za-z0-9]+$/.test(scopeId.trim())) {
+    throw new UploadError("Refusing to call Plaud's upload API without a Personal workspace scope.");
+  }
+  return scopeId.trim();
 }
 
 /**
@@ -210,7 +222,10 @@ async function callJson<T>(method: "GET" | "POST", path: string, body: unknown, 
 
   // The web app tags upload calls with an extra `edit_from: web4` header.
   const extra: Record<string, string> = method === "POST" ? { "content-type": "application/json" } : {};
-  if (path.startsWith("/file-app/v4/upload/")) extra.edit_from = "web4";
+  if (path.startsWith("/file-app/v4/upload/")) {
+    extra.edit_from = "web4";
+    scopeId = requireScope(scopeId ?? "");
+  }
   const headers = apiHeaders(scopeId, extra);
 
   const res = await withNetworkErrors(host, () =>
@@ -250,7 +265,7 @@ async function callJson<T>(method: "GET" | "POST", path: string, body: unknown, 
         : parsed.status === -3900
           ? "The Authorization header is malformed — check for stray brackets or quotes around the value."
           : parsed.status === FILE_NAME_CONFLICT
-            ? "Personal already has a recording with this title. Nothing was created. Rename or remove the existing one, or import with a different --title."
+            ? "Personal already has a recording with this title. Nothing was created. To add a copy anyway, import again with --extra-copy (or Import again on the web page); or use a different --title."
             : undefined;
     throw new UploadError(`${path} reported status ${parsed.status}: ${message}`, hint, parsed.status);
   }
@@ -273,17 +288,23 @@ export function assertTokenUsable(): void {
   }
 }
 
-export async function listWorkspaces(): Promise<Workspace[]> {
-  const data = await callJson<{ workspaces?: Workspace[] }>("GET", "/team-app/workspaces/list", undefined);
-  return data?.workspaces ?? [];
-}
-
 /**
- * The Personal workspace id, read from Plaud. Read-only, so it doubles as the
- * connection check: it proves Plaud accepts the login without creating anything.
+ * The Personal workspace id, from the bearer, confirmed by Plaud: a scoped,
+ * read-only `workspace/me` must report the same workspace. It doubles as the
+ * connection check — it proves Plaud accepts the login and creates nothing.
+ * (`/team-app/workspaces/list` answers a workspace token with "invalid
+ * request", 2026-12-15, so it is not used.)
  */
 export async function resolvePersonalWorkspace(): Promise<string> {
-  return pickPersonalWorkspace(await listWorkspaces());
+  const scope = personalScopeFromBearer(requireAuth());
+  const me = await callJson<{ basic?: { workspace_id?: string } }>("GET", "/user-app/profile/workspace/me", undefined, scope);
+  if (me?.basic?.workspace_id !== scope) {
+    throw new UploadError(
+      "Plaud did not confirm the Personal workspace this login names.",
+      "Nothing was uploaded. Reload your Personal workspace at web.plaud.ai and try again.",
+    );
+  }
+  return scope;
 }
 
 export interface CreateUploadOptions {
@@ -377,6 +398,9 @@ export interface ConfirmOptions {
   fileName: string;
   /** Epoch ms. This is what dates the recording — pass the ORIGINAL meeting time. */
   startTime: number;
+  /** Only for an explicit extra copy: let Plaud keep both on a title clash.
+   *  Without it a clash is refused (status -1800413), which is the default. */
+  keepBoth?: boolean;
 }
 
 /** Web uploads carry this scene source (101), as before v4. */
@@ -394,6 +418,7 @@ export async function confirmAudio(scopeId: string, opts: ConfirmOptions): Promi
       scene_source: SCENE_SOURCE_WEB,
       // The workspace's top level, as the web app sends from the recordings list.
       target_node_id: "root",
+      ...(opts.keepBoth ? { conflict_strategy: "keep_both" } : {}),
     },
     scopeId,
   );

@@ -91,15 +91,17 @@ export async function importArchive(opts: ImportOptions): Promise<ImportResult> 
 
   assertTokenUsable();
 
-  // Where the recording lands is decided here, from Plaud's own workspace list,
-  // never from whichever workspace the browser last had open (PRD O6).
+  // Where the recording lands is decided here: the bearer's own Personal
+  // workspace, confirmed by Plaud — never the browser's open tab (PRD O6).
   const scope = await resolvePersonalWorkspace();
   const title = opts.title || basename(opts.audioPath);
   const target = await createUpload(scope, { fileName: title, fileSize: bytes });
   const file = readFileSync(opts.audioPath);
   const ranges = planParts(file.length, target.partUrls.length, target.partSize);
 
-  if (ranges.length !== target.partUrls.length) {
+  // The parts must cover every byte: too few URLs would otherwise "succeed"
+  // with a truncated recording. Checked before anything is sent.
+  if (ranges.length !== target.partUrls.length || (ranges.at(-1)?.end ?? 0) !== file.length) {
     throw new UploadError(
       `Plaud asked for ${target.partUrls.length} parts but this file splits into ${ranges.length}.`,
       "Plaud's part size has probably changed; PART_SIZE in src/uploadClient.ts needs updating.",
@@ -138,6 +140,7 @@ export async function importArchive(opts: ImportOptions): Promise<ImportResult> 
       uploadId: target.uploadId,
       fileName: title,
       startTime: opts.startTime,
+      keepBoth: Boolean(opts.extraCopy),
     });
   } catch (e) {
     // Plaud explicitly refused (a body status, e.g. a name conflict): nothing

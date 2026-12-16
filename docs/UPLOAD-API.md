@@ -15,7 +15,7 @@ Plaud rebuilt its web API. Observed from a HAR of an upload through the web app
 | | Pre-v4 (2026-09) | v4 (2026-12) |
 |---|---|---|
 | Credentials | `Authorization` bearer + `x-pld-user` + `x-device-id` | `Authorization` bearer + `x-device-id`. **`x-pld-user` no longer appears on any request.** |
-| Workspace | implied by the session | explicit per request: `x-scope-type: workspace` + `x-scope-id: ws_…` |
+| Workspace | implied by the session | explicit per request: `x-scope-type: workspace` + `x-scope-id: ws_…`; the bearer is a **workspace token** naming its workspace (`wid`, `wtype`) |
 | File API prefix | `/file/` | `/file-app/v4/` |
 | Upload | `get_upload_presigned_url` → S3 → `merge_multipart` → `confirm_upload` | `upload/create` → S3 → `upload/merge-part` → `upload/confirm-audio-web` |
 | New file id | returned by the server, bare, `of_`-prefixed elsewhere | **minted by the client**: `f_` + a UUIDv7 in hex |
@@ -24,28 +24,44 @@ Every other header the web app sends (`app-platform: web`, `app-language`,
 `edit-from: web`, `x-request-id` (a UUID), `x-timezone-iana`, `traceparent`) is
 client-invented. Upload calls also carry an `edit_from: web4` header.
 
-## Which workspace: Personal, resolved from Plaud, never from the open tab
+## Which workspace: the bearer's own Personal workspace, confirmed by Plaud
 
 `x-scope-id` decides where a recording lands, so PlaudPort never takes it from
-whichever workspace the browser last had open. Before each import it reads:
+whichever workspace the browser last had open.
 
-```
-GET https://api.plaud.ai/team-app/workspaces/list      (no scope headers)
--> { status: 0, data: { workspaces: [ { workspace_id: "ws_…", workspace_type, status,
-       name, member_count, is_owner, role, region, … } ] } }
-```
+**The v4 bearer is a workspace token.** Its JWT payload (readable locally, no
+secret involved) carries `wid` (the workspace id, `ws_…`) and `wtype` (`"0"` or
+`"1"`), alongside `exp`, `sub`, `mid`, `region` and others. Before each import
+PlaudPort:
 
-and uses the **one** workspace with `workspace_type` `0` and `status: "active"`.
-Zero or several such workspaces → refuse and upload nothing.
+1. reads `wid` and `wtype` from the bearer, and refuses unless `wid` is a
+   non-blank `ws_…` id and `wtype` is `"0"` (Personal);
+2. confirms it with Plaud, read-only:
 
-Evidence that type `0` is Personal (2026-12-15, the owner's account): two
-workspaces listed — type `0`, active, one member, an 8-character name; and type
-`1`, inactive, two members. The web app's upload from the Personal view was
-scoped to the type-`0` workspace. If Plaud adds a field that names Personal
-explicitly, prefer it.
+   ```
+   GET https://api.plaud.ai/user-app/profile/workspace/me     (scoped to wid)
+   -> { status: 0, data: { basic: { workspace_id, user_id, member_id, … }, kvs } }
+   ```
 
-The same read is the connection check (`npm run check:auth`, the web page's
-**Check connection**): it proves Plaud accepts the bearer and creates nothing.
+   and refuses unless `basic.workspace_id` equals `wid`;
+3. scopes every upload call to `wid`. An upload call without a valid scope is
+   refused in code before anything is sent.
+
+Evidence that type `0` is Personal (2026-12-15, the owner's account): the
+web app's workspace list shows a type-`0` active one-member workspace and a
+type-`1` inactive team workspace; the web app's upload from the Personal view
+was scoped to the type-`0` one; and the bearer captured while viewing Personal
+has `wtype "0"`. **Pending:** confirmation on an account where a team workspace
+is active and selected (its bearer should carry `wtype "1"` and be refused).
+
+`GET /team-app/workspaces/list?include_details=true` is **not** used: called
+with the workspace bearer it answers `status -1: invalid request`, scoped or
+not (the web app presumably authenticates it differently). An account-level
+call (`/user-app/profile/account/me`) answers HTTP 401 to the same bearer.
+
+The same confirmation is the connection check (`npm run check:auth`, the web
+page's **Check connection**): it proves Plaud accepts the bearer and creates
+nothing.
 
 ## The v4 sequence
 
@@ -109,8 +125,11 @@ POST https://api.plaud.ai/file-app/v4/upload/confirm-audio-web   (scoped)
 - Optional fields the web app can send: `conflict_strategy` (e.g. `keep_both`)
   and `file_info.tag_ids`.
 - A title already in use is refused with body `status -1800413` (and a
-  `suggested_name`). Nothing is created; PlaudPort reports it rather than
-  silently renaming.
+  `suggested_name`). Nothing is created; by default PlaudPort reports it rather
+  than silently renaming. An explicit extra copy (`--extra-copy`, or **Import
+  again** on the web page) sends `conflict_strategy: "keep_both"`.
+- Before sending any bytes, PlaudPort checks that the part URLs cover the whole
+  file (the last part must end at the file size).
 - There is no `file_md5` in the reply any more, so the checksum comparison
   `import:audio` used to print is gone.
 

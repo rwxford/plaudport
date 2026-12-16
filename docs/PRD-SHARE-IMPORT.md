@@ -132,9 +132,12 @@ refresh endpoint that has not been captured — see `docs/UPLOAD-API.md`.
   API moved to `/file-app/v4/`, `x-pld-user` disappeared, and every call is
   scoped to a workspace by `x-scope-id`. `import:audio` now runs
   `upload/create` → PUT parts → `upload/merge-part` → `upload/confirm-audio-web`
-  and resolves the **Personal** workspace from Plaud's workspace list before
-  each import, refusing if it is ambiguous, so a recording can never land in a
-  team workspace because of whichever tab was open. The Chrome extension
+  and scopes every call to the **Personal** workspace named by the bearer (a
+  v4 workspace token, `wtype "0"`), confirmed by Plaud's `workspace/me` before
+  each import; a team-workspace or unnamed bearer is refused, so a recording
+  can never land in a team workspace because of whichever tab was open.
+  `--extra-copy` sends `conflict_strategy: keep_both`; by default a title
+  clash is refused. The Chrome extension
   captures from `/file-app/` and no longer requires `x-pld-user`. v4 returns no
   MD5, so criterion 3's checksum comparison is no longer printed; MCP
   verification is unchanged. Automated tests and the fake-Plaud self-test pass;

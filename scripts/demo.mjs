@@ -139,12 +139,10 @@ async function main() {
         res.writeHead(200, { etag: `"${createHash("md5").update(body).digest("hex")}"` });
         res.end();
       });
-    } else if (req.method === "GET" && url.endsWith("/team-app/workspaces/list")) {
+    } else if (req.method === "GET" && url.endsWith("/user-app/profile/workspace/me")) {
+      // Confirms the workspace the request is scoped to, as Plaud does.
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ status: 0, data: { workspaces: [
-        { workspace_id: "ws_demoTeam", workspace_type: "1", status: "active" },
-        { workspace_id: "ws_demoPersonal", workspace_type: "0", status: "active" },
-      ] } }));
+      res.end(JSON.stringify({ status: 0, data: { basic: { workspace_id: req.headers["x-scope-id"] } } }));
     } else if (req.method === "POST") {
       if (url.includes("/file-app/v4/upload/")) uploadScopes.add(`${req.headers["x-scope-type"]}:${req.headers["x-scope-id"]}`);
       const chunks = [];
@@ -268,8 +266,8 @@ async function main() {
 
   // 6. upload the archived audio into a stand-in workspace
   console.log("\nStep 4: importing the archived audio into a workspace…");
-  // A fictional unsigned bearer that expires in an hour; uploads need nothing else.
-  const demoBearer = ["e30", Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url"), "demo"].join(".");
+  // A fictional unsigned workspace token for a Personal workspace, valid an hour.
+  const demoBearer = ["e30", Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600, wid: "ws_demoPersonal", wtype: "0" })).toString("base64url"), "demo"].join(".");
   const importEnv = { ...shareEnv, PLAUD_AUTH: `Bearer ${demoBearer}`, PLAUD_DEVICE_ID: "demo-device", PLAUD_USER_TOKEN: "" };
   const imported = await run(["src/importAudio.ts", "--from-share", shareDir], importEnv);
   check(imported.code === 0, "import:audio ran");
@@ -281,7 +279,7 @@ async function main() {
     "bytes reassembled from the uploaded parts match the original file",
   );
   check(Array.isArray(mergeBody?.parts) && mergeBody.parts.every((p) => p.etag && p.part_number), "merge-part sent etag + part_number per part");
-  check(uploadScopes.size === 1 && uploadScopes.has("workspace:ws_demoPersonal"), "every upload call was scoped to the Personal workspace, not the team one");
+  check(uploadScopes.size === 1 && uploadScopes.has("workspace:ws_demoPersonal"), "every upload call was scoped to the bearer's Personal workspace");
   {
     // S3 refuses to reassemble when any part but the last is under 5 MiB.
     const sizes = [...uploaded.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => b.length);

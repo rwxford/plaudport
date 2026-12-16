@@ -8,8 +8,8 @@ import { resolvePersonalWorkspace, UploadError } from "./uploadClient.js";
  *
  *   npm run check:auth
  *
- * Reads your workspace list from Plaud and finds your Personal workspace — the
- * same lookup every import makes first. It is read-only: nothing is created.
+ * Checks that the login names your Personal workspace and that Plaud confirms
+ * it — the same check every import makes first. Read-only: nothing is created.
  *
  * Prints a fingerprint of the values it loaded — length and first/last few
  * characters — so you can compare against what DevTools shows without pasting
@@ -67,8 +67,8 @@ async function main() {
 
   try {
     await resolvePersonalWorkspace();
-    console.log("Authenticated. Plaud listed exactly one active Personal workspace; imports will go there.");
-    console.log("Nothing was created — this check only reads your workspace list.");
+    console.log("Authenticated. This login is for your Personal workspace, and Plaud confirmed it; imports will go there.");
+    console.log("Nothing was created — this check only reads your workspace profile.");
   } catch (e) {
     if (e instanceof UploadError) {
       console.error(`Not working yet: ${e.message}`);
