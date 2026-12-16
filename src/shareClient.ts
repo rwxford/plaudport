@@ -73,7 +73,12 @@ export interface ShareDetail {
    * with any entry here is incomplete and is not uploaded.
    */
   artifact_errors?: string[];
+  /** Added by PlaudPort: the data_file fields whose artifact failed, matching artifact_errors. */
+  artifact_failed?: ShareTextField[];
 }
+
+/** The data_file fields a v4 share's text artifacts fill. */
+export type ShareTextField = "trans_result" | "transaction_polish" | "outline_result" | "notes_list";
 
 /** One object of a v4 share: a presigned URL to one artifact. */
 export interface ShareObject {
@@ -216,7 +221,14 @@ async function readCapped(res: Response, limit: number, what: string): Promise<B
   const chunks: Uint8Array[] = [];
   let total = 0;
   for (;;) {
-    const { done, value } = await reader.read();
+    let step: ReadableStreamReadResult<Uint8Array>;
+    try {
+      step = await reader.read();
+    } catch {
+      // The body broke off after the headers (connection reset, timeout).
+      throw new ShareApiError(`The download of the share's ${what} was interrupted.`, "Run the command again to retry it.");
+    }
+    const { done, value } = step;
     if (done) break;
     total += value.byteLength;
     if (total > limit) {
@@ -304,20 +316,22 @@ export async function normalizeShareV4(body: ShareV4Body): Promise<ShareDetail> 
   // Each artifact is fetched on its own: one expired or broken link must not
   // cost the others, nor stop the audio being fetched afterwards.
   const errors: string[] = [];
-  const keep = async <T>(p: Promise<T>): Promise<T | undefined> => {
+  const failed: ShareTextField[] = [];
+  const keep = async <T>(field: ShareTextField, p: Promise<T>): Promise<T | undefined> => {
     try {
       return await p;
     } catch (e) {
       if (!(e instanceof ShareApiError)) throw e;
       errors.push(e.hint ? `${e.message} ${e.hint}` : e.message);
+      failed.push(field);
       return undefined;
     }
   };
   const [trans, polish, topics, summaryText] = await Promise.all([
-    keep(downloadJsonArray<Utterance>(transcript, "transcript")),
-    keep(downloadJsonArray<Utterance>(polished, "polished transcript")),
-    keep(downloadJsonArray<OutlineTopic>(outline, "outline")),
-    summary?.content_url ? keep(downloadArtifact(summary.content_url, "summary")) : Promise.resolve(undefined),
+    keep("trans_result", downloadJsonArray<Utterance>(transcript, "transcript")),
+    keep("transaction_polish", downloadJsonArray<Utterance>(polished, "polished transcript")),
+    keep("outline_result", downloadJsonArray<OutlineTopic>(outline, "outline")),
+    summary?.content_url ? keep("notes_list", downloadArtifact(summary.content_url, "summary")) : Promise.resolve(undefined),
   ]);
 
   return {
@@ -337,7 +351,7 @@ export async function normalizeShareV4(body: ShareV4Body): Promise<ShareDetail> 
       outline_result: topics,
       notes_list: summaryText?.trim() ? [{ data_type: "summary", data_title: "Summary", data_content: summaryText }] : undefined,
     },
-    ...(errors.length ? { artifact_errors: errors } : {}),
+    ...(errors.length ? { artifact_errors: errors, artifact_failed: failed } : {}),
   };
 }
 

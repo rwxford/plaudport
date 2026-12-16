@@ -399,6 +399,27 @@ async function main() {
     const completedManifest = JSON.parse(readFileSync(join(partialDir, "manifest.json"), "utf8"));
     check(completed.code === 0 && completedManifest.artifactErrors === undefined, "a clean re-fetch clears the error");
     check(/Next: import it/.test(completed.out), "and offers the import again");
+
+    // Codex review of 638e8cf, #1: a later failed refresh keeps the last good copy.
+    v4SummaryExpired = true;
+    const refreshed = await run(["src/shareFetch.ts", `${partialId}::v4-partial-token`], shareEnv);
+    const keptManifest = JSON.parse(readFileSync(join(partialDir, "manifest.json"), "utf8"));
+    const keptDetail = JSON.parse(readFileSync(join(partialDir, "detail.json"), "utf8"));
+    check(/Kept the copy saved earlier/.test(refreshed.out), "a failed summary refresh says it kept the earlier copy");
+    check(/A demo summary/.test(keptDetail.data_file?.notes_list?.[0]?.data_content ?? "") &&
+      /A demo summary/.test(readFileSync(join(partialDir, "recording.md"), "utf8")), "and the saved summary is not erased");
+    check(keptManifest.artifactErrors === undefined, "so the backup still counts as complete");
+
+    // Codex review of 638e8cf, #3: `npm run import` exits non-zero when an
+    // incomplete backup blocks the upload, and keeps the partial backup.
+    const blockedId = SHARE_ID.replace(/0$/, "6");
+    const createsBeforeBatch = uploadCreates;
+    const blocked = await run(["src/importBatch.ts", `${blockedId}::v4-partial-token`], importEnv);
+    const blockedOk = blocked.code !== 0 && /backup incomplete/.test(blocked.out);
+    check(blockedOk, "import exits non-zero when an incomplete backup blocks the upload", blockedOk ? undefined : blocked.out.slice(-600));
+    check(uploadCreates === createsBeforeBatch, "and uploads nothing");
+    check(existsSync(join(DEMO_DIR, "shares", `${blockedId}-demo-v4-meeting`, "transcript.txt")), "while keeping the partial backup");
+    v4SummaryExpired = false;
   }
 
   // 6b. a recording downloaded from somewhere else (Gong hands out WAV or MP4)

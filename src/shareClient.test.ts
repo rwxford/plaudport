@@ -44,6 +44,12 @@ before(async () => {
       if (url.startsWith("/store/polished_transcript.json.gz")) return void res.end(gzipSync(JSON.stringify(V4_POLISHED)));
       if (url.startsWith("/store/outline.json")) return void res.end(JSON.stringify(V4_OUTLINE));
       if (url.startsWith("/store/summary.md")) return void res.end(V4_SUMMARY);
+      if (url.startsWith("/store/broken")) {
+        // Headers, part of the body, then the connection drops.
+        res.writeHead(200, { "content-length": "1000" });
+        res.write("## Half a summ");
+        return void setTimeout(() => res.destroy(), 20);
+      }
       if (url.startsWith("/store/forbidden")) { res.writeHead(403); return void res.end("Request has expired"); }
       // A redirect, even to an allowlisted host, is refused: fetch would follow
       // it without the allowlist seeing the destination.
@@ -74,6 +80,7 @@ before(async () => {
       return void res.end(JSON.stringify(body));
     };
     if (url.includes("::v4partial")) return swap(3, "/store/forbidden"); // SUMMARY
+    if (url.includes("::v4broken")) return swap(3, "/store/broken"); // SUMMARY
     if (url.includes("::v4redirect")) return swap(1, "/store/redirect"); // TRANSCRIPT
     if (url.includes("::v4huge")) return swap(4, "/store/huge"); // OUTLINE
     if (url.includes("::v4evilhost")) {
@@ -206,4 +213,13 @@ test("one failed artifact does not cost the others", async () => {
   assert.equal(detail.is_audio, 1);
   // A complete share carries no errors.
   assert.equal((await mod.fetchShareDetail(refFor("v4token"))).artifact_errors, undefined);
+});
+
+// Codex review of 638e8cf, finding 2.
+test("a body that breaks off mid-download fails only that artifact", async () => {
+  const detail = await mod.fetchShareDetail(refFor("v4broken"));
+  assert.match(detail.artifact_errors?.join("\n") ?? "", /download of the share's summary was interrupted/);
+  assert.deepEqual(detail.artifact_failed, ["notes_list"]);
+  assert.equal(detail.data_file?.notes_list, undefined);
+  assert.deepEqual(detail.data_file?.trans_result, V4_TRANSCRIPT, "the others still arrive");
 });
