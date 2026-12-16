@@ -134,7 +134,14 @@ POST https://api.plaud.ai/file-app/v4/upload/confirm-audio-web   (scoped)
   folder's `node_id`, or omits `target_node_id` if there is none. Sending
   `"root"` (as a capture from the top-level view does) puts each recording in
   its own new top-level folder — observed 2026-12-15 for both a web upload and
-  a PlaudPort import. **Live check pending** on the next real import.
+  a PlaudPort import.
+
+  **Verified live 2026-12-16:** with the Imports folder as target, the
+  recording lands in Imports, but Plaud still wraps it in a new folder named
+  after the recording: `Imports/<title>/<recording>`. The request body matches
+  the web app's field for field (its `iW()` only maps an empty target to
+  `root`), so the wrapper folder is created by Plaud's server on every audio
+  upload, not by anything the client sends.
 - Optional fields the web app can send: `conflict_strategy` (e.g. `keep_both`)
   and `file_info.tag_ids`.
 - A title already in use is refused with body `status -1800413` (and a
