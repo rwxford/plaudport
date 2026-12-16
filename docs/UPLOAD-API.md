@@ -112,7 +112,7 @@ Note the field names changed from v1's `Etag`/`PartNumber`.
 
 ```
 POST https://api.plaud.ai/file-app/v4/upload/confirm-audio-web   (scoped)
-{ file_id, upload_id, file_name, start_time, scene_source: 101, target_node_id: "root" }
+{ file_id, upload_id, file_name, start_time, scene_source: 101, target_node_id: <Imports folder node> }
 -> { status: 0, data: { file_id, upload_id, node_id, folder_node_id, task_status, version_ms } }
 ```
 
@@ -120,8 +120,21 @@ POST https://api.plaud.ai/file-app/v4/upload/confirm-audio-web   (scoped)
   (the web app's `backendFileId`; the leading 48 bits are the time in ms, so
   observed ids sort by creation time).
 - `start_time` is epoch ms and dates the recording: pass the original meeting time.
-- `target_node_id: "root"` is the workspace's top level, as sent from the
-  recordings list.
+- `target_node_id` is the folder the recording is created in. The web app
+  uploads into the **Imports** system folder, which it finds among the root's
+  children:
+
+  ```
+  GET https://api.plaud.ai/file-app/v4/folders/children?node_id=root&page_size=100   (scoped)
+  -> { status: 0, data: { items: [ { node_id, type /*1 folder, 2 file*/, system_folder_type, … } ], next_cursor } }
+  ```
+
+  `system_folder_type` (web app enum): `0` normal, `1` Recordings, `2` **Imports**,
+  `4` Trash, `5` sync conflicts, `6` Welcome. PlaudPort sends the Imports
+  folder's `node_id`, or omits `target_node_id` if there is none. Sending
+  `"root"` (as a capture from the top-level view does) puts each recording in
+  its own new top-level folder — observed 2026-12-15 for both a web upload and
+  a PlaudPort import. **Live check pending** on the next real import.
 - Optional fields the web app can send: `conflict_strategy` (e.g. `keep_both`)
   and `file_info.tag_ids`.
 - A title already in use is refused with body `status -1800413` (and a

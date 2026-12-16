@@ -3,6 +3,7 @@ import {
   assertTokenUsable,
   confirmAudio,
   createUpload,
+  findImportsFolder,
   mergeParts,
   newFileId,
   planParts,
@@ -124,6 +125,8 @@ export async function importArchive(opts: ImportOptions): Promise<ImportResult> 
   }
 
   await mergeParts(scope, target.uploadId, parts);
+  // File it under Imports, as Plaud's own upload does (read-only lookup).
+  const importsFolder = await findImportsFolder(scope);
 
   // Persist BEFORE the write that creates a Plaud recording. If the response
   // is lost (or saving its id fails), retrying must not create another copy.
@@ -141,6 +144,7 @@ export async function importArchive(opts: ImportOptions): Promise<ImportResult> 
       fileName: title,
       startTime: opts.startTime,
       keepBoth: Boolean(opts.extraCopy),
+      targetNodeId: importsFolder,
     });
   } catch (e) {
     // Plaud explicitly refused (a body status, e.g. a name conflict): nothing

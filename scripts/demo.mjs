@@ -179,6 +179,12 @@ async function main() {
         res.writeHead(200, { etag: `"${createHash("md5").update(body).digest("hex")}"` });
         res.end();
       });
+    } else if (req.method === "GET" && url.includes("/file-app/v4/folders/children")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: 0, data: { items: [
+        { node_id: "n_demoRecordings", type: 1, system_folder_type: 1 },
+        { node_id: "n_demoImports", type: 1, system_folder_type: 2 },
+      ] } }));
     } else if (req.method === "GET" && url.endsWith("/user-app/profile/workspace/me")) {
       // Confirms the workspace the request is scoped to, as Plaud does.
       res.writeHead(200, { "content-type": "application/json" });
@@ -340,7 +346,8 @@ async function main() {
     const oversized = sizes.slice(0, -1).every((n) => n >= 5 * 1024 * 1024);
     check(sizes.length === 1 || oversized, "every part but the last is at least 5 MiB");
   }
-  check(confirmBody?.scene_source === 101 && confirmBody?.target_node_id === "root", "confirm-audio-web sent the constants the web app sends");
+  check(confirmBody?.scene_source === 101, "confirm-audio-web sent scene_source 101");
+  check(confirmBody?.target_node_id === "n_demoImports", "filed the recording under the Imports folder");
   check(/^f_[0-9a-f]{32}$/.test(confirmBody?.file_id ?? ""), "file_id minted as f_ + a UUIDv7 in hex");
   check(!/\.(mp3|wav)$/i.test(confirmBody?.file_name ?? ""), "file name sent without its extension");
   check(confirmBody?.start_time === Date.parse("2026-09-14T16:18:35.000Z"), "kept the ORIGINAL recording date, not the upload time");

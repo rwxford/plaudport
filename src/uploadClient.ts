@@ -12,7 +12,8 @@ import { randomBytes, randomUUID } from "node:crypto";
  *   2. PUT  each part to S3                       -> an ETag per part
  *      (POST /file-app/v4/upload/refresh-url re-issues an expired part URL)
  *   3. POST /file-app/v4/upload/merge-part        -> reassemble
- *   4. POST /file-app/v4/upload/confirm-audio-web -> the recording exists
+ *   4. GET  /file-app/v4/folders/children         -> find the Imports folder
+ *   5. POST /file-app/v4/upload/confirm-audio-web -> the recording exists, in Imports
  *
  * Authenticated by the Authorization bearer plus x-device-id. Every call in
  * 1–4 is scoped to one workspace by `x-scope-type: workspace` + `x-scope-id`;
@@ -392,6 +393,42 @@ export async function mergeParts(scopeId: string, uploadId: string, parts: Uploa
   await callJson("POST", "/file-app/v4/upload/merge-part", { upload_id: uploadId, parts }, scopeId);
 }
 
+/** Plaud's system folder kinds (web app enum, 2026-12): 1 Recordings, 2 Imports, 4 Trash, 6 Welcome. */
+export const SYSTEM_FOLDER_IMPORT = 2;
+const NODE_TYPE_FOLDER = 1;
+
+interface FolderItem {
+  node_id?: string;
+  type?: number;
+  system_folder_type?: number;
+}
+
+/**
+ * The Imports system folder's node id in the scoped workspace, or undefined if
+ * there is none. The web app uploads into it (it looks up the root folder with
+ * system_folder_type IMPORT); uploading to "root" instead puts each recording
+ * in its own new top-level folder. Read-only.
+ */
+export async function findImportsFolder(scopeId: string): Promise<string | undefined> {
+  let cursor: string | undefined;
+  for (let page = 0; page < 20; page++) {
+    const query = new URLSearchParams({ node_id: "root", page_size: "100", ...(cursor ? { cursor } : {}) });
+    const data = await callJson<{ items?: FolderItem[]; next_cursor?: string }>(
+      "GET",
+      `/file-app/v4/folders/children?${query}`,
+      undefined,
+      requireScope(scopeId),
+    );
+    const found = (data?.items ?? []).find(
+      (i) => i.type === NODE_TYPE_FOLDER && i.system_folder_type === SYSTEM_FOLDER_IMPORT && typeof i.node_id === "string" && i.node_id.trim(),
+    );
+    if (found) return found.node_id!.trim();
+    if (!data?.next_cursor || data.next_cursor === cursor) return undefined;
+    cursor = data.next_cursor;
+  }
+  return undefined;
+}
+
 export interface ConfirmOptions {
   fileId: string;
   uploadId: string;
@@ -401,6 +438,8 @@ export interface ConfirmOptions {
   /** Only for an explicit extra copy: let Plaud keep both on a title clash.
    *  Without it a clash is refused (status -1800413), which is the default. */
   keepBoth?: boolean;
+  /** Folder to create the recording in (the Imports folder). Omitted: Plaud's default. */
+  targetNodeId?: string;
 }
 
 /** Web uploads carry this scene source (101), as before v4. */
@@ -416,8 +455,9 @@ export async function confirmAudio(scopeId: string, opts: ConfirmOptions): Promi
       file_name: displayName(opts.fileName),
       start_time: opts.startTime,
       scene_source: SCENE_SOURCE_WEB,
-      // The workspace's top level, as the web app sends from the recordings list.
-      target_node_id: "root",
+      // The Imports folder when there is one, as the web app does; otherwise
+      // left to Plaud. ("root" would put each recording in its own new folder.)
+      ...(opts.targetNodeId ? { target_node_id: opts.targetNodeId } : {}),
       ...(opts.keepBoth ? { conflict_strategy: "keep_both" } : {}),
     },
     scopeId,

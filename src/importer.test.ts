@@ -26,7 +26,7 @@ interface Fixture {
 }
 
 /** A stand-in for Plaud v4. `onConfirm` decides the confirm-audio-web reply. */
-function fakePlaud(dir: string, onConfirm: () => Response | Promise<Response>, opts: { expireFirstPart?: boolean; partUrls?: number } = {}) {
+function fakePlaud(dir: string, onConfirm: () => Response | Promise<Response>, opts: { expireFirstPart?: boolean; partUrls?: number; noImportsFolder?: boolean } = {}) {
   const f: Fixture = { confirms: 0, creates: 0, refreshes: 0, scopes: new Set() };
   let expired = opts.expireFirstPart ?? false;
   const fetchImpl = async (input: unknown, init?: RequestInit) => {
@@ -37,6 +37,14 @@ function fakePlaud(dir: string, onConfirm: () => Response | Promise<Response>, o
       assert.ok(headers.get("authorization")?.startsWith("Bearer "));
       assert.equal(headers.get("x-pld-user"), null, "x-pld-user is no longer sent");
       return Response.json({ status: 0, data: { basic: { workspace_id: headers.get("x-scope-id") } } });
+    }
+    if (url.includes("/file-app/v4/folders/children")) {
+      assert.equal(headers.get("x-scope-id"), PERSONAL);
+      if (opts.noImportsFolder) return Response.json({ status: 0, data: { items: [{ node_id: "n_rec", type: 1, system_folder_type: 1 }] } });
+      const page2 = url.includes("cursor=");
+      return Response.json({ status: 0, data: page2
+        ? { items: [{ node_id: "n_fictionalImports", type: 1, system_folder_type: 2 }] }
+        : { items: [{ node_id: "n_rec", type: 1, system_folder_type: 1 }, { node_id: "n_file", type: 2, system_folder_type: 2 }], next_cursor: "page2" } });
     }
     if (url.includes("/file-app/v4/upload/")) f.scopes.add(headers.get("x-scope-id"));
     if (url.endsWith("/file-app/v4/upload/create")) {
@@ -116,7 +124,7 @@ test("confirmation requires a recording ID and uncertain results block duplicate
     assert.equal(f.confirmBody?.start_time, 1_700_000_000_000, "dated with the ORIGINAL recording time");
     assert.equal(f.confirmBody?.file_name, "Fictional meeting");
     assert.equal(f.confirmBody?.scene_source, 101);
-    assert.equal(f.confirmBody?.target_node_id, "root");
+    assert.equal(f.confirmBody?.target_node_id, "n_fictionalImports", "filed under Imports (found on page 2, folders only)");
     assert.match(String(f.confirmBody?.file_id), /^f_[0-9a-f]{32}$/);
   } finally {
     globalThis.fetch = originalFetch;
@@ -226,4 +234,19 @@ test("new file ids are f_ + a UUIDv7 in hex, time-ordered like the web app's", a
   assert.equal(id[14], "7", "version nibble");
   assert.match(id[18]!, /[89ab]/, "RFC 4122 variant");
   assert.ok(newFileId(now) < newFileId(now + 1), "ids sort by time");
+});
+
+test("without an Imports folder the target is left to Plaud, not forced to root", async () => {
+  const { importArchive } = await import("./importer.js");
+  const { dir, opts } = workdir();
+  const originalFetch = globalThis.fetch;
+  const { f, fetchImpl } = fakePlaud(dir, () => Response.json({ status: 0, data: { file_id: "f_fictionalrecording" } }), { noImportsFolder: true });
+  globalThis.fetch = fetchImpl;
+  try {
+    await importArchive(opts);
+    assert.ok(f.confirmBody && !("target_node_id" in f.confirmBody));
+  } finally {
+    globalThis.fetch = originalFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
