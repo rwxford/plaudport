@@ -41,9 +41,11 @@ updating the helper code. The extension source still lives in the checkout.
 ## Everyday use
 
 Use the existing `npm run import -- ...` command. While you use Plaud in Chrome,
-the extension observes authenticated file requests and writes updated
-`PLAUD_AUTH`, `PLAUD_USER_TOKEN` and `PLAUD_DEVICE_ID` to the private credential
-store together. PlaudPort loads them automatically alongside your local `.env`. Other
+the extension observes authenticated file requests (`api.plaud.ai/file-app/…`,
+or the older `/file/…`) and writes updated `PLAUD_AUTH` and `PLAUD_DEVICE_ID`
+to the private credential store together. Plaud's v4 web app (2026-12) no longer
+sends `x-pld-user`; if a request does carry it, `PLAUD_USER_TOKEN` is saved too,
+but uploads no longer use it. PlaudPort loads them automatically alongside your local `.env`. Other
 settings are preserved; you do not need to edit them. No upload or other Plaud
 write is triggered by the extension or helper.
 
@@ -57,7 +59,9 @@ wins, so keep Plaud on your intended **Personal** workspace. Do not load it in
 profiles for other Plaud accounts. Switching accounts or workspaces may replace
 the credentials used by your next import. Already-running commands keep the
 credentials they loaded when they started: restart them after a refresh.
-Current Chrome credentials override the same three keys in `.env`. Explicit
+Current Chrome credentials override the same keys in `.env`, unless the
+extension's saved bearer has expired and `.env` holds an unexpired one (set with
+`npm run set:auth`): then `.env`'s bearer and device id are used. Explicit
 shell environment variables take precedence over both files; unset old
 exported `PLAUD_AUTH`, `PLAUD_USER_TOKEN`, and `PLAUD_DEVICE_ID` values if needed.
 
@@ -73,8 +77,12 @@ require Chrome access to your Documents folder or changes to macOS protections.
 
 - **No badge:** click the extension icon for diagnostics, then reload a signed-in Personal workspace. A request must contain
   all three headers. Public share pages and login requests do not qualify. The
-  extension supports the observed `api.plaud.ai/file/` API; a Plaud API change
-  may require updating it.
+  extension supports the observed `api.plaud.ai/file-app/` (v4) and older
+  `/file/` APIs; a Plaud API change may require updating it.
+- **Popup says "File API: no" while your recordings are on screen:** Plaud has
+  moved its file API again. Capture one recordings-list request's path and
+  header **names** in DevTools (never values) and update
+  `chrome-extension/capture.mjs`. Meanwhile, `npm run set:auth` works.
 - **Orange `!`:** run `npm run chrome:install` from the intended checkout, then
   reload Plaud. Check that Node still exists at the path used for installation
   (rerun the installer after a Node upgrade or moving the checkout). Chrome's

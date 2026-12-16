@@ -222,13 +222,6 @@ export const config = {
 } as const;
 
 /**
- * The `x-pld-user` header value, which authenticates writes to your own Plaud
- * workspace. Demanded only by code that uploads, so every read-only tool keeps
- * working without it. Full account access — keep it in .env, never in the repo.
- */
-let cachedUserToken: string | null = null;
-
-/**
  * The `x-device-id` the Plaud web app sends. It is STABLE per browser session,
  * and a session token may well be bound to it — so a fresh random id on every
  * request is a good way to look like a different device each time. Configurable
@@ -245,32 +238,16 @@ export function getDeviceId(): string {
 }
 
 /**
- * Drop the memoized user token (and adopt a newly-configured device id) so the
- * next request re-reads them from the environment. The web UI calls this when it
- * reloads credentials mid-run: otherwise a refreshed Authorization header would
- * ride alongside a stale `x-pld-user` / `x-device-id` from before the refresh.
+ * Adopt a newly-configured device id so the next request re-reads it from the
+ * environment. The web UI calls this when it reloads credentials mid-run:
+ * otherwise a refreshed Authorization header would ride alongside a stale
+ * `x-device-id` from before the refresh. (The bearer itself is read per request.)
  * A generated device id is kept as-is — only an explicitly configured one is
  * adopted — so this never silently changes the device identity on each reload.
  */
 export function refreshCachedCredentials(): void {
-  cachedUserToken = null;
   const configured = unwrapValue(process.env.PLAUD_DEVICE_ID ?? "");
   if (configured) deviceId = configured;
-}
-
-export function requireUserToken(): string {
-  if (cachedUserToken) return cachedUserToken;
-  const token = unwrapValue(process.env.PLAUD_USER_TOKEN ?? "");
-  if (token.length < 10) {
-    console.error(
-      "PLAUD_USER_TOKEN is not set.\n" +
-        "It is the `x-pld-user` header the Plaud web app sends when you are signed in.\n" +
-        "See docs/UPLOAD-API.md for how to capture it, then put it in .env (which is gitignored).",
-    );
-    process.exit(1);
-  }
-  cachedUserToken = token;
-  return token;
 }
 
 const CredentialsSchema = z.object({

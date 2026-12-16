@@ -1,15 +1,17 @@
 import { manifestPath, readManifest, type ImportRecord, type Logger } from "./archive.js";
 import {
   assertTokenUsable,
-  confirmUpload,
+  confirmAudio,
+  createUpload,
   mergeParts,
+  newFileId,
   planParts,
-  requestUpload,
+  refreshPartUrl,
+  resolvePersonalWorkspace,
   uploadPart,
   UploadError,
   type UploadedPart,
 } from "./uploadClient.js";
-import { createHash } from "node:crypto";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 
@@ -27,7 +29,6 @@ export interface ImportOptions {
    *  and records the result. */
   shareDir?: string;
   extraCopy?: boolean;
-  sessionId?: number;
   log?: Logger;
 }
 
@@ -36,6 +37,8 @@ export interface ImportResult {
   fileId?: string;
   fileIdPrefixed?: string;
   bytes: number;
+  /** Pre-v4 confirm_upload returned an MD5 to compare. v4 returns none, so this
+   *  is now always undefined; kept so callers can still report it if it returns. */
   checksumMatched?: boolean;
   /** A copy was already in Plaud before this call. True for a skip, and for a
    *  deliberate re-import with extraCopy — so callers can say so either way. */
@@ -46,9 +49,21 @@ export interface ImportResult {
 
 const noop: Logger = () => {};
 
-/** Plaud's ids carry an `of_` prefix everywhere except confirm_upload's reply. */
+/**
+ * The id as Plaud shows it elsewhere. Pre-v4 confirm_upload replied with a bare
+ * id that other APIs prefix with `of_`; v4 ids already carry `f_` (2026-12).
+ */
 export function prefixedFileId(id: string | undefined): string | undefined {
-  return id ? (id.startsWith("of_") ? id : `of_${id}`) : undefined;
+  return id ? (/^o?f_/.test(id) ? id : `of_${id}`) : undefined;
+}
+
+/** Clear the pending-confirmation guard; only for outcomes known not to have created a recording. */
+function clearPending(shareDir: string | undefined): void {
+  if (!shareDir) return;
+  const manifest = readManifest<ImportRecord>(shareDir);
+  if (!manifest?.importConfirmationPending) return;
+  delete manifest.importConfirmationPending;
+  writeFileSync(manifestPath(shareDir), JSON.stringify(manifest, null, 2));
 }
 
 export async function importArchive(opts: ImportOptions): Promise<ImportResult> {
@@ -76,9 +91,13 @@ export async function importArchive(opts: ImportOptions): Promise<ImportResult> 
 
   assertTokenUsable();
 
-  const target = await requestUpload(bytes);
+  // Where the recording lands is decided here, from Plaud's own workspace list,
+  // never from whichever workspace the browser last had open (PRD O6).
+  const scope = await resolvePersonalWorkspace();
+  const title = opts.title || basename(opts.audioPath);
+  const target = await createUpload(scope, { fileName: title, fileSize: bytes });
   const file = readFileSync(opts.audioPath);
-  const ranges = planParts(file.length, target.partUrls.length);
+  const ranges = planParts(file.length, target.partUrls.length, target.partSize);
 
   if (ranges.length !== target.partUrls.length) {
     throw new UploadError(
@@ -90,11 +109,19 @@ export async function importArchive(opts: ImportOptions): Promise<ImportResult> 
   const parts: UploadedPart[] = [];
   for (const [i, url] of target.partUrls.entries()) {
     const range = ranges[i]!;
+    const body = file.subarray(range.start, range.end);
     log(`  Uploading part ${range.partNumber} of ${ranges.length}…`);
-    parts.push(await uploadPart(url, range.partNumber, file.subarray(range.start, range.end)));
+    try {
+      parts.push(await uploadPart(url, range.partNumber, body));
+    } catch (e) {
+      // An expired presigned URL is refused by storage with 400/403; Plaud re-issues it.
+      if (!(e instanceof UploadError) || (e.storageStatus !== 400 && e.storageStatus !== 403)) throw e;
+      const fresh = await refreshPartUrl(scope, target.uploadId, range.partNumber);
+      parts.push(await uploadPart(fresh, range.partNumber, body));
+    }
   }
 
-  await mergeParts(target.uploadId, target.objectName, parts);
+  await mergeParts(scope, target.uploadId, parts);
 
   // Persist BEFORE the write that creates a Plaud recording. If the response
   // is lost (or saving its id fails), retrying must not create another copy.
@@ -104,28 +131,32 @@ export async function importArchive(opts: ImportOptions): Promise<ImportResult> 
     manifest.importConfirmationPending = true;
     writeFileSync(manifestPath(opts.shareDir), JSON.stringify(manifest, null, 2));
   }
-  const created = await confirmUpload({
-    uploadId: target.uploadId,
-    objectName: target.objectName,
-    filename: opts.title || basename(opts.audioPath),
-    startTime: opts.startTime,
-    sessionId: opts.sessionId ?? 0,
-  });
-
-  if (typeof created?.id !== "string" || !created.id.trim()) {
-    throw new UploadError("Plaud did not return a recording ID. Check Personal before importing again; the recording may already exist.");
+  let created;
+  try {
+    created = await confirmAudio(scope, {
+      fileId: newFileId(),
+      uploadId: target.uploadId,
+      fileName: title,
+      startTime: opts.startTime,
+    });
+  } catch (e) {
+    // Plaud explicitly refused (a body status, e.g. a name conflict): nothing
+    // was created, so a retry is safe. Lost replies keep the guard.
+    if (e instanceof UploadError && e.plaudStatus !== undefined) clearPending(opts.shareDir);
+    throw e;
   }
 
-  const checksumMatched = created.file_md5
-    ? createHash("md5").update(file).digest("hex") === created.file_md5
-    : undefined;
+  if (typeof created?.file_id !== "string" || !created.file_id.trim()) {
+    throw new UploadError("Plaud did not return a recording ID. Check Personal before importing again; the recording may already exist.");
+  }
+  const createdId = created.file_id;
 
-  if (opts.shareDir && created.id) {
+  if (opts.shareDir) {
     const manifest = readManifest<ImportRecord>(opts.shareDir);
     if (manifest) {
       delete manifest.importConfirmationPending;
-      manifest.importedFileId = created.id;
-      manifest.importedFileIdPrefixed = prefixedFileId(created.id);
+      manifest.importedFileId = createdId;
+      manifest.importedFileIdPrefixed = prefixedFileId(createdId);
       manifest.importedAt = new Date().toISOString();
       writeFileSync(manifestPath(opts.shareDir), JSON.stringify(manifest, null, 2));
     }
@@ -133,10 +164,9 @@ export async function importArchive(opts: ImportOptions): Promise<ImportResult> 
 
   return {
     status: "imported",
-    fileId: created.id,
-    fileIdPrefixed: prefixedFileId(created.id),
+    fileId: createdId,
+    fileIdPrefixed: prefixedFileId(createdId),
     bytes,
-    checksumMatched,
     wasAlreadyImported: Boolean(previousFileIdPrefixed),
     previousFileIdPrefixed,
   };

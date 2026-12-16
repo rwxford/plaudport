@@ -55,9 +55,10 @@ You are responsible for your own use of it under Plaud's terms of service.
 
 ## Chrome credential sync
 
-The optional Manifest V3 extension observes only `https://api.plaud.ai/file/*`
-requests initiated by `https://web.plaud.ai`. It forwards only `authorization`,
-`x-pld-user` and `x-device-id` from a single request through Chrome native
+The optional Manifest V3 extension captures only from `https://api.plaud.ai/file/*`
+and `https://api.plaud.ai/file-app/*` requests initiated by `https://web.plaud.ai`.
+It forwards only `authorization`, `x-device-id` and, if present, `x-pld-user`
+from a single request through Chrome native
 messaging to the local helper. It does not forward cookies, request URLs,
 request bodies, recordings or transcripts. It has no content scripts, browser
 storage, external messaging, or listening network port. Captured credentials

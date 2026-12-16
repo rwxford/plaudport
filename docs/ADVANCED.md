@@ -19,9 +19,9 @@ All settings come from the environment; `.env.example` is the template.
 |---|---|---|---|
 | `PLAUD_API_BASE` | yes | — | Origin + path prefix of the Plaud web API |
 | `PLAUD_TOKEN` | yes | — | Bearer token from web.plaud.ai (**secret**) |
-| `PLAUD_USER_TOKEN` | for upload | — | `x-pld-user` header from a signed-in session (**secret**) |
+| `PLAUD_USER_TOKEN` | no | — | Legacy `x-pld-user` header; unused since Plaud's v4 web app (2026-12) |
 | `PLAUD_DEVICE_ID` | for upload | generated | `x-device-id` from that same session |
-| `PLAUD_AUTH` | maybe | — | `Authorization` header, if Plaud sends one (**secret**) |
+| `PLAUD_AUTH` | for upload | — | `Authorization` bearer from a signed-in session; kept current by the Chrome extension (**secret**) |
 | `PLAUD_COOKIE` | maybe | — | `Cookie` header, if Plaud authenticates by cookie (**secret**) |
 | `PLAUD_EXTRA_HEADERS` | no | — | JSON of extra headers, if your account needs them |
 | `PLAUD_ALLOWED_HOSTS` | no | Plaud web/api/resource + the S3 buckets (incl. the 4.0 audio host) | SSRF guard for every outbound call |
@@ -62,7 +62,7 @@ freshness); they're listed and commented out at the bottom of `.env.example`.
 | `npm run web` | Local web page: paste a link, click Import, watch progress (loopback only) |
 | `npm run import:audio -- --from-share <dir>` | Upload an already-archived recording (lower level) |
 | `npm run fetch:share -- "<link>"` | Archive only, without uploading (lower level) |
-| `npm run check:auth` | Check your upload credentials, and when they expire |
+| `npm run check:auth` | Check your upload credentials and when they expire; finds your Personal workspace (read-only) |
 | `npm run chrome:install` | Set up automatic credential sync from Chrome (macOS; one-time extension setup) |
 | `npm run test:chrome` | Test the Chrome extension and native helper without a Plaud account |
 | `npm run set:auth` | Manual fallback: update the bearer token from the clipboard |

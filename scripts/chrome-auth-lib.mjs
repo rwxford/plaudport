@@ -25,13 +25,13 @@ export function validateCredentials(message, now = Date.now()) {
   const expiresAt = tokenExpiry(auth, now);
   if (!expiresAt) throw new Error('Token is invalid, expired, or expires within a minute. Reload Plaud.');
   // No whitespace, quotes, comments, newlines or dotenv syntax from headers.
-  for (const value of [userToken, deviceId]) {
-    if (typeof value !== 'string' || value.length < 1 || value.length > 8192 || !/^[A-Za-z0-9._~+\/-]+=*$/.test(value)) {
-      throw new Error('Invalid session headers.');
-    }
-  }
-  if (userToken.length < 10) throw new Error('Invalid session headers.');
-  return { values: { PLAUD_AUTH: auth, PLAUD_USER_TOKEN: userToken, PLAUD_DEVICE_ID: deviceId }, expiresAt };
+  // x-pld-user is optional: Plaud's v4 web app (2026-12) no longer sends it.
+  const safe = value => typeof value === 'string' && value.length >= 1 && value.length <= 8192 && /^[A-Za-z0-9._~+\/-]+=*$/.test(value);
+  if (!safe(deviceId)) throw new Error('Invalid session headers.');
+  if (userToken !== undefined && (!safe(userToken) || userToken.length < 10)) throw new Error('Invalid session headers.');
+  const values = { PLAUD_AUTH: auth, PLAUD_DEVICE_ID: deviceId };
+  if (userToken !== undefined) values.PLAUD_USER_TOKEN = userToken;
+  return { values, expiresAt };
 }
 
 export function mergeCredentials(before, values) {

@@ -112,10 +112,11 @@ async function main() {
 
   let audioLinkRequests = 0;
   let port = 0;
-  // Stand-in for the upload flow (docs/UPLOAD-API.md).
+  // Stand-in for the v4 upload flow (docs/UPLOAD-API.md).
   const uploaded = new Map();
   let confirmBody = null;
   let mergeBody = null;
+  const uploadScopes = new Set();
   const server = createServer((req, res) => {
     const url = req.url ?? "";
     if (url.startsWith("/media/recording.wav")) {
@@ -138,33 +139,37 @@ async function main() {
         res.writeHead(200, { etag: `"${createHash("md5").update(body).digest("hex")}"` });
         res.end();
       });
+    } else if (req.method === "GET" && url.endsWith("/team-app/workspaces/list")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: 0, data: { workspaces: [
+        { workspace_id: "ws_demoTeam", workspace_type: "1", status: "active" },
+        { workspace_id: "ws_demoPersonal", workspace_type: "0", status: "active" },
+      ] } }));
     } else if (req.method === "POST") {
+      if (url.includes("/file-app/v4/upload/")) uploadScopes.add(`${req.headers["x-scope-type"]}:${req.headers["x-scope-id"]}`);
       const chunks = [];
       req.on("data", (d) => chunks.push(d));
       req.on("end", () => {
         const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
         res.writeHead(200, { "content-type": "application/json" });
-        if (url.endsWith("/file/welcome")) {
-          res.end(JSON.stringify({ status: 0, data: { session_id: "demo-session-0000", workspace_id: "ws_demo" } }));
-        } else if (url.endsWith("/file/get_upload_presigned_url")) {
-          const parts = Math.max(1, Math.ceil(body.filesize / (5 * 1024 * 1024)));
+        if (url.endsWith("/file-app/v4/upload/create")) {
+          const parts = Math.max(1, Math.ceil(body.file_size / (5 * 1024 * 1024)));
           res.end(JSON.stringify({
             status: 0,
             data: {
-              part_urls: Array.from({ length: parts }, (_, i) => `http://127.0.0.1:${port}/upload/part?partNumber=${i + 1}`),
               upload_id: "demo-upload-id",
-              object_name: "demo-object.mp3",
+              part_urls: Array.from({ length: parts }, (_, i) => `http://127.0.0.1:${port}/upload/part?partNumber=${i + 1}`),
+              total_chunks: parts,
             },
           }));
-        } else if (url.endsWith("/file/merge_multipart")) {
+        } else if (url.endsWith("/file-app/v4/upload/merge-part")) {
           mergeBody = body;
-          res.end(JSON.stringify({ status: 0, data: { object_name: body.object_name, upload_id: body.upload_id } }));
-        } else if (url.endsWith("/file/confirm_upload")) {
+          res.end(JSON.stringify({ status: 0, data: { upload_id: body.upload_id } }));
+        } else if (url.endsWith("/file-app/v4/upload/confirm-audio-web")) {
           confirmBody = body;
-          const all = Buffer.concat([...uploaded.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => b));
           res.end(JSON.stringify({
             status: 0,
-            data: { id: "demo-file-id", workspace_id: "ws_demo", filesize: all.length, file_md5: createHash("md5").update(all).digest("hex") },
+            data: { file_id: "f_demo-file-id", upload_id: body.upload_id, node_id: "n_demo", task_status: 0 },
           }));
         } else {
           res.end(JSON.stringify({ status: 0, data: {} }));
@@ -263,34 +268,34 @@ async function main() {
 
   // 6. upload the archived audio into a stand-in workspace
   console.log("\nStep 4: importing the archived audio into a workspace…");
-  const importEnv = { ...shareEnv, PLAUD_USER_TOKEN: "demo-user-token-0000" };
+  // A fictional unsigned bearer that expires in an hour; uploads need nothing else.
+  const demoBearer = ["e30", Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url"), "demo"].join(".");
+  const importEnv = { ...shareEnv, PLAUD_AUTH: `Bearer ${demoBearer}`, PLAUD_DEVICE_ID: "demo-device", PLAUD_USER_TOKEN: "" };
   const imported = await run(["src/importAudio.ts", "--from-share", shareDir], importEnv);
   check(imported.code === 0, "import:audio ran");
-  check(/Plaud file id: of_demo-file-id/.test(imported.out), "created a file record, reported with Plaud's of_ prefix");
-  check(/Checksum matches/.test(imported.out), "Plaud's copy checksums identical to ours");
+  check(/Plaud file id: f_demo-file-id/.test(imported.out), "created a file record, reported with Plaud's own f_ id");
 
   const reassembled = Buffer.concat([...uploaded.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => b));
   check(
     createHash("sha256").update(reassembled).digest("hex") === expected,
     "bytes reassembled from the uploaded parts match the original file",
   );
-  check(Array.isArray(mergeBody?.parts) && mergeBody.parts.every((p) => p.Etag && p.PartNumber), "merge sent Etag + PartNumber per part");
+  check(Array.isArray(mergeBody?.parts) && mergeBody.parts.every((p) => p.etag && p.part_number), "merge-part sent etag + part_number per part");
+  check(uploadScopes.size === 1 && uploadScopes.has("workspace:ws_demoPersonal"), "every upload call was scoped to the Personal workspace, not the team one");
   {
     // S3 refuses to reassemble when any part but the last is under 5 MiB.
     const sizes = [...uploaded.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => b.length);
     const oversized = sizes.slice(0, -1).every((n) => n >= 5 * 1024 * 1024);
     check(sizes.length === 1 || oversized, "every part but the last is at least 5 MiB");
   }
-  check(confirmBody?.scene === 101 && confirmBody?.is_tmp === 0 && confirmBody?.file_type === "MP3", "confirm_upload sent the constants Plaud expects");
-  check(!/\.(mp3|wav)$/i.test(confirmBody?.filename ?? ""), "filename sent without its extension");
+  check(confirmBody?.scene_source === 101 && confirmBody?.target_node_id === "root", "confirm-audio-web sent the constants the web app sends");
+  check(/^f_[0-9a-f]{32}$/.test(confirmBody?.file_id ?? ""), "file_id minted as f_ + a UUIDv7 in hex");
+  check(!/\.(mp3|wav)$/i.test(confirmBody?.file_name ?? ""), "file name sent without its extension");
   check(confirmBody?.start_time === Date.parse("2026-09-14T16:18:35.000Z"), "kept the ORIGINAL recording date, not the upload time");
-  check(typeof confirmBody?.timezone === "number", "timezone sent as a UTC offset number");
-  check(Number.isInteger(confirmBody?.session_id), "session_id sent as an integer, not a UUID");
-  check(typeof confirmBody?.serial_number === "string" && confirmBody.serial_number.length === 36, "serial_number sent as a 36-char string");
 
   const finalManifest = JSON.parse(readFileSync(join(shareDir, "manifest.json"), "utf8"));
-  check(finalManifest.importedFileId === "demo-file-id", "recorded the new file id in the archive manifest");
-  check(finalManifest.importedFileIdPrefixed === "of_demo-file-id", "recorded the of_-prefixed form too");
+  check(finalManifest.importedFileId === "f_demo-file-id", "recorded the new file id in the archive manifest");
+  check(finalManifest.importedFileIdPrefixed === "f_demo-file-id", "and does not add an of_ prefix to a v4 id");
 
   // Re-importing must not upload a second copy unless asked for one.
   const partsBefore = [...uploaded.values()].reduce((n, b) => n + b.length, 0);
@@ -302,7 +307,7 @@ async function main() {
   // --extra-copy re-uploads, and says it was already there rather than silently duplicating.
   const extraCopy = await run(["src/importAudio.ts", "--from-share", shareDir, "--extra-copy"], importEnv);
   check(/Imported again/.test(extraCopy.out), "an --extra-copy import says it imported again");
-  check(/was already in Plaud as of_demo-file-id/.test(extraCopy.out), "and names the copy that was already there");
+  check(/was already in Plaud as f_demo-file-id/.test(extraCopy.out), "and names the copy that was already there");
 
   // 6b. a recording downloaded from somewhere else (Gong hands out WAV or MP4)
   console.log("\nStep 5: importing a downloaded recording (a stand-in for a Gong WAV)…");
@@ -324,20 +329,20 @@ async function main() {
       sent.subarray(0, 3).toString("latin1") === "ID3" || (sent[0] === 0xff && (sent[1] & 0xe0) === 0xe0),
       "what was uploaded is an MP3, not the WAV",
     );
-    check(confirmBody?.file_type === "MP3" && confirmBody?.filename === "Demo Gong call", "confirmed with the given title");
+    check(confirmBody?.file_name === "Demo Gong call", "confirmed with the given title");
     check(confirmBody?.start_time === new Date(2026, 8, 20, 14, 30).getTime(), "dated with --date, read as local time");
 
     const importsDir = join(DEMO_DIR, "imports");
     const archived = existsSync(importsDir) ? readdirSync(importsDir).find((d) => d.endsWith("-demo-gong-call")) : undefined;
     const localManifest = archived ? JSON.parse(readFileSync(join(importsDir, archived, "manifest.json"), "utf8")) : {};
-    check(localManifest.importedFileIdPrefixed === "of_demo-file-id", "archived the MP3 and recorded the Plaud file id");
+    check(localManifest.importedFileIdPrefixed === "f_demo-file-id", "archived the MP3 and recorded the Plaud file id");
 
     // The same download under another name must be recognised by its content.
     const bytesBefore = [...uploaded.values()].reduce((n, b) => n + b.length, 0);
     const renamed = join(DEMO_DIR, "renamed copy.wav");
     copyFileSync(gongWav, renamed);
     const again2 = await run(["src/importBatch.ts", renamed], importEnv);
-    check(/Already in Plaud as of_demo-file-id/.test(again2.out), "a renamed copy of the same file is recognised");
+    check(/Already in Plaud as f_demo-file-id/.test(again2.out), "a renamed copy of the same file is recognised");
     check([...uploaded.values()].reduce((n, b) => n + b.length, 0) === bytesBefore, "and nothing is uploaded again");
 
     // Without --date, a download's timestamp is the download day: say so.

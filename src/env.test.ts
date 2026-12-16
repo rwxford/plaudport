@@ -1,4 +1,4 @@
-import { parseEnv, unwrapValue, mergeEnvironment } from "./env.js";
+import { parseEnv, unwrapValue, mergeEnvironment, chromeCredentialsWin } from "./env.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -58,4 +58,23 @@ test("current Chrome credentials override local credentials, but explicit shell 
     { PLAUD_AUTH: "stale-value", PLAUD_DEVICE_ID: "old-device", FOO: "keep" },
     { PLAUD_AUTH: "chrome-value", PLAUD_USER_TOKEN: "chrome-user", PLAUD_DEVICE_ID: "chrome-device", FOO: "ignore", PLAUD_COOKIE: "ignore" });
   assert.deepEqual(result, { PLAUD_AUTH: "shell-value", PLAUD_DEVICE_ID: "chrome-device", FOO: "keep", PLAUD_USER_TOKEN: "chrome-user" });
+});
+
+// Fictional unsigned JWTs: only the exp claim matters here.
+const jwt = (expSeconds: number) =>
+  ["e30", Buffer.from(JSON.stringify({ exp: expSeconds })).toString("base64url"), "sig"].join(".");
+
+test("an expired Chrome bearer yields to an unexpired one set by hand in .env", () => {
+  const now = Date.parse("2026-12-15T12:00:00Z");
+  const past = jwt(now / 1000 - 3600), future = jwt(now / 1000 + 3600);
+  const local = { PLAUD_AUTH: `Bearer ${future}`, PLAUD_DEVICE_ID: "local-device" };
+  const chrome = { PLAUD_AUTH: `Bearer ${past}`, PLAUD_DEVICE_ID: "chrome-device", PLAUD_USER_TOKEN: "chrome-user" };
+  assert.equal(chromeCredentialsWin(local, chrome, now), false);
+  const merged = mergeEnvironment({}, local, chrome, now);
+  // The three keys move together: no Chrome device id alongside the local bearer.
+  assert.deepEqual(merged, local);
+  // A current Chrome bearer still wins, and so does an expired one when .env's is expired too.
+  assert.equal(chromeCredentialsWin(local, { ...chrome, PLAUD_AUTH: `Bearer ${future}` }, now), true);
+  assert.equal(chromeCredentialsWin({ PLAUD_AUTH: past }, chrome, now), true);
+  assert.equal(chromeCredentialsWin({}, chrome, now), true);
 });

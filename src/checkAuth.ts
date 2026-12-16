@@ -1,16 +1,15 @@
 import { getDeviceId } from "./config.js";
 import { unwrapValue } from "./env.js";
 import { readTokenExpiry } from "./jwt.js";
-import { requestUpload, UploadError } from "./uploadClient.js";
+import { resolvePersonalWorkspace, UploadError } from "./uploadClient.js";
 
 /**
  * Check whether your Plaud credentials work, without uploading anything.
  *
  *   npm run check:auth
  *
- * Asks Plaud for an upload target for a 1 MB file and throws the answer away.
- * Nothing is stored in your workspace: an upload target that never receives
- * bytes and is never confirmed does not become a recording.
+ * Reads your workspace list from Plaud and finds your Personal workspace — the
+ * same lookup every import makes first. It is read-only: nothing is created.
  *
  * Prints a fingerprint of the values it loaded — length and first/last few
  * characters — so you can compare against what DevTools shows without pasting
@@ -32,23 +31,19 @@ function fingerprint(value: string): string {
 }
 
 async function main() {
-  const token = unwrapValue(process.env.PLAUD_USER_TOKEN ?? "");
-  const rawToken = process.env.PLAUD_USER_TOKEN ?? "";
+  const auth = unwrapValue(process.env.PLAUD_AUTH ?? "");
+  const rawAuth = process.env.PLAUD_AUTH ?? "";
 
   console.log("\nCredentials as this tool loaded them:\n");
-  console.log(`  PLAUD_USER_TOKEN  ${fingerprint(token)}`);
+  console.log(`  PLAUD_AUTH        ${rawAuth ? fingerprint(auth) : "(not set)"}`);
   console.log(`  PLAUD_DEVICE_ID   ${process.env.PLAUD_DEVICE_ID ? fingerprint(process.env.PLAUD_DEVICE_ID.trim()) : `(not set — using ${getDeviceId()})`}`);
-  console.log(`  PLAUD_AUTH        ${process.env.PLAUD_AUTH ? fingerprint(unwrapValue(process.env.PLAUD_AUTH)) : "(not set)"}`);
   console.log(`  PLAUD_COOKIE      ${process.env.PLAUD_COOKIE ? "set" : "(not set)"}`);
+  // Plaud's v4 web app (2026-12) no longer sends x-pld-user; uploads do not use it.
 
-  if (rawToken !== token) {
-    console.log("\n  NOTE: the token had leading/trailing whitespace, which was trimmed.");
-  }
-  if (/\s/.test(token)) {
-    console.log("\n  WARNING: the token contains a space. It was probably copied with something extra.");
+  if (rawAuth.trim() !== rawAuth) {
+    console.log("\n  NOTE: PLAUD_AUTH had leading/trailing whitespace, which was trimmed.");
   }
   for (const [name, raw] of [
-    ["PLAUD_USER_TOKEN", process.env.PLAUD_USER_TOKEN],
     ["PLAUD_AUTH", process.env.PLAUD_AUTH],
     ["PLAUD_COOKIE", process.env.PLAUD_COOKIE],
   ] as const) {
@@ -56,7 +51,6 @@ async function main() {
     if (warning) console.log(`\n  NOTE: ${warning} Stripped automatically, but worth fixing in .env.`);
   }
 
-  const auth = unwrapValue(process.env.PLAUD_AUTH ?? "");
   const expiry = auth ? readTokenExpiry(auth) : null;
   if (expiry) {
     console.log(
@@ -69,21 +63,19 @@ async function main() {
   }
 
   console.log("\nCompare the first/last characters and the length against DevTools:");
-  console.log("  web.plaud.ai → Network → any api.plaud.ai request → Request Headers → x-pld-user\n");
+  console.log("  web.plaud.ai → Network → any api.plaud.ai/file-app/ request → Request Headers → Authorization\n");
 
   try {
-    await requestUpload(1_048_576);
-    console.log("Authenticated. Plaud issued an upload target, which we discarded.");
-    console.log("Nothing was added to your workspace — an unconfirmed upload never becomes a recording.");
+    await resolvePersonalWorkspace();
+    console.log("Authenticated. Plaud listed exactly one active Personal workspace; imports will go there.");
+    console.log("Nothing was created — this check only reads your workspace list.");
   } catch (e) {
     if (e instanceof UploadError) {
       console.error(`Not working yet: ${e.message}`);
       if (e.hint) console.error(e.hint);
-      console.error("\nIf the fingerprint above matches DevTools exactly, the token is not the problem.");
-      console.error("Check a real api.plaud.ai/file/ request in DevTools > Request Headers for an");
-      console.error("`authorization` or `cookie` header. Chrome's sanitized HAR export removes both,");
-      console.error("so a capture can look credential-free when it was not. If one is there, set");
-      console.error("PLAUD_AUTH or PLAUD_COOKIE in .env and run this again.");
+      console.error("\nIf the fingerprint above matches DevTools exactly, the bearer is not the problem.");
+      console.error("Chrome's sanitized HAR export removes Authorization and Cookie, so a capture can");
+      console.error("look credential-free when it was not.");
       process.exit(1);
     }
     throw e;

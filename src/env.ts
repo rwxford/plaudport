@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { readTokenExpiry } from "./jwt.js";
 
 /**
  * Minimal .env loading.
@@ -58,15 +59,34 @@ export function unwrapValue(value: string): string {
   return v;
 }
 
+/**
+ * Whether the Chrome store's credentials should win over `.env`'s.
+ * Normally yes: the extension keeps them current. But when the extension has
+ * stopped capturing (Plaud changed its web API in 2026-12), its last bearer
+ * expires and would shadow a fresh one set by hand with `npm run set:auth`. An
+ * expired Chrome bearer therefore yields to an unexpired local one; the three
+ * keys move together so a bearer never rides with another session's device id.
+ */
+export function chromeCredentialsWin(local: Record<string, string>, chrome: Record<string, string>, now = Date.now()): boolean {
+  if (!chrome.PLAUD_AUTH) return true;
+  const chromeExpiry = readTokenExpiry(unwrapValue(chrome.PLAUD_AUTH), now);
+  if (!chromeExpiry?.expired) return true;
+  const localExpiry = local.PLAUD_AUTH ? readTokenExpiry(unwrapValue(local.PLAUD_AUTH), now) : null;
+  return !(localExpiry && !localExpiry.expired);
+}
+
 /** Current Chrome credentials override stale local copies; explicit shell values win. */
 export function mergeEnvironment(
   explicit: Record<string, string | undefined>,
   local: Record<string, string>,
   chrome: Record<string, string>,
+  now = Date.now(),
 ): Record<string, string> {
   const merged = { ...local };
-  for (const key of ["PLAUD_AUTH", "PLAUD_USER_TOKEN", "PLAUD_DEVICE_ID"]) {
-    if (chrome[key]) merged[key] = chrome[key]!;
+  if (chromeCredentialsWin(local, chrome, now)) {
+    for (const key of ["PLAUD_AUTH", "PLAUD_USER_TOKEN", "PLAUD_DEVICE_ID"]) {
+      if (chrome[key]) merged[key] = chrome[key]!;
+    }
   }
   for (const [key, value] of Object.entries(explicit)) {
     if (value !== undefined && value !== "") merged[key] = value;
@@ -109,8 +129,10 @@ export function reloadCredentialsFromEnvFile(path = ".env"): void {
     process.platform === "darwin" && path === ".env"
       ? readSettings(join(homedir(), "Library/Application Support/PlaudPort/chrome-auth.env"))
       : {};
+  const chromeWins = chromeCredentialsWin(local, chrome);
   for (const key of CREDENTIAL_KEYS) {
-    const next = chrome[key] || local[key]; // Chrome wins; empty/absent is ignored
+    // Chrome wins unless its bearer expired and .env's has not; empty/absent is ignored.
+    const next = (chromeWins ? chrome[key] || local[key] : local[key] || chrome[key]);
     if (next) process.env[key] = next;
   }
 }
