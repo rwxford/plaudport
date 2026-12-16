@@ -8,6 +8,45 @@ change is `npm run scan:har -- <a browser HAR of the share page>`.
 
 No content from the observed recording appears here — field names and shapes only.
 
+## 2026-12-15: the v4 response format
+
+Same path, same no-auth model, **new response body**. Recorded from a
+logged-out HAR of a share page (`npm run scan:har`), shapes only. The older
+format below is still parsed if Plaud ever returns it.
+
+```
+GET /share/v4/access/<pub_id>::<token>        (no auth; web-app headers as before)
+-> { status: 0, msg, data: {
+       node: { node_id, name, created_at_show_ms, updated_at_show_ms },
+       meta: { file_id, file_type: "REC", duration /*ms*/, task_status, start_time /*epoch ms*/ },
+       objects: [ { object_id, object_type, content_id, content_url, mime_type,
+                    language?, task_status?, relation_content_ids? }, … ],
+       speaker_list: [],
+       relation_content_mapping: { <content_id>: <presigned url> } } }
+```
+
+Each object is one artifact, downloaded from its presigned `content_url` on
+`prod-plaud-content-storage.s3-accelerate.amazonaws.com` with no app headers:
+
+| `object_type` | `mime_type` | Body |
+|---|---|---|
+| `AUDIO_TRANSCODED` | `audio/mpeg` | the MP3 — **replaces the `…/audio` call** |
+| `TRANSCRIPT` | `text/vnd.plaud.transcript+json` | gzipped JSON array of utterances |
+| `POLISHED_TRANSCRIPT` | `text/vnd.plaud.polished_transcript+json` | gzipped JSON array: `start_time, end_time, content, speaker, original_speaker, segment_uid` |
+| `SUMMARY` | `text/vnd.plaud.summary+markdown` | Markdown |
+| `OUTLINE` | `text/vnd.plaud.outline+json` | JSON array: `start_time, end_time, topic` |
+
+`.json.gz` objects are stored gzipped and may be served **without** a
+`content-encoding` header, so the client checks for the gzip magic bytes.
+`src/shareClient.ts` maps this onto the older `ShareDetail` shape (`node.name`
+→ `filename`, `meta.start_time`/`duration`, utterance arrays unchanged, the
+summary as one note), so the archive files and formats are unchanged. The audio
+URL is re-read from a fresh access call right before downloading, since it
+expires. Every artifact host is checked against `PLAUD_ALLOWED_HOSTS`.
+
+Verified: unit tests, the fake-Plaud self-test, and a live `fetch:share` of a
+real link (2026-12-15: audio, both transcripts and metadata archived).
+
 ## Authentication: none — but the request must look like the web app
 
 A share link is its own authorisation. There is no bearer token, no cookie, no

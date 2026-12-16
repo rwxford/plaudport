@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 
 const ROOT = process.cwd();
 const DEMO_DIR = join(ROOT, "data", "demo");
@@ -111,6 +112,7 @@ async function main() {
   };
 
   let audioLinkRequests = 0;
+  let v4AccessRequests = 0;
   let port = 0;
   // Stand-in for the v4 upload flow (docs/UPLOAD-API.md).
   const uploaded = new Map();
@@ -122,6 +124,44 @@ async function main() {
     if (url.startsWith("/media/recording.wav")) {
       res.writeHead(200, { "content-type": "audio/wav", "content-length": audio.length });
       res.end(audio);
+    } else if (url.startsWith("/store/v4/")) {
+      // Plaud v4 (2026-12): each share artifact is its own presigned object;
+      // the .json.gz ones are stored gzipped with no content-encoding header.
+      const v4 = {
+        "/store/v4/transcript.json.gz": gzipSync(JSON.stringify(detail.data_file.trans_result)),
+        "/store/v4/polished_transcript.json.gz": gzipSync(JSON.stringify(detail.data_file.transaction_polish)),
+        "/store/v4/outline.json": JSON.stringify(detail.data_file.outline_result),
+        "/store/v4/summary.md": "## Summary\n\nA demo summary.\n",
+      }[url.split("?")[0]];
+      if (url.startsWith("/store/v4/audio.mp3")) {
+        res.writeHead(200, { "content-type": "audio/mpeg", "content-length": audio.length });
+        res.end(audio);
+      } else if (v4) {
+        res.writeHead(200);
+        res.end(v4);
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    } else if (url.includes("/access/") && url.includes("::v4-demo-token")) {
+      v4AccessRequests++;
+      const at = (name) => `http://127.0.0.1:${port}/store/v4/${name}`;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        status: 0,
+        msg: "success",
+        data: {
+          node: { node_id: "n_demo", name: "Demo v4 meeting", created_at_show_ms: Date.parse("2026-12-15T15:00:00Z") },
+          meta: { file_id: "f_demo", file_type: "REC", duration: 2000, task_status: 1, start_time: Date.parse("2026-12-15T15:00:00Z") },
+          objects: [
+            { object_type: "AUDIO_TRANSCODED", mime_type: "audio/mpeg", content_url: at("audio.mp3?X-Amz-Signature=pretend") },
+            { object_type: "TRANSCRIPT", language: "en", content_url: at("transcript.json.gz") },
+            { object_type: "POLISHED_TRANSCRIPT", language: "en", content_url: at("polished_transcript.json.gz") },
+            { object_type: "SUMMARY", language: "en", content_url: at("summary.md") },
+            { object_type: "OUTLINE", language: "en", content_url: at("outline.json") },
+          ],
+        },
+      }));
     } else if (url.includes("/access/") && url.endsWith("/audio")) {
       audioLinkRequests++;
       res.writeHead(200, { "content-type": "application/json" });
@@ -263,6 +303,20 @@ async function main() {
   const again = await run(["src/shareFetch.ts", `${SHARE_ID}::${SHARE_TOKEN}`], shareEnv);
   check(/already archived/.test(again.out), "re-running skips the download instead of duplicating");
   check(audioLinkRequests === 1, "asked for the audio link exactly once across both runs");
+
+  // 5b. the same, in Plaud's v4 share format (2026-12): one access call lists
+  // presigned artifacts; there is no separate /audio call.
+  const linkCallsBefore = audioLinkRequests;
+  const v4Share = await run(["src/shareFetch.ts", `${SHARE_ID.replace(/0$/, "4")}::v4-demo-token`], shareEnv);
+  check(v4Share.code === 0, "fetch:share ran on a v4-format share", v4Share.code === 0 ? undefined : v4Share.out.slice(-400));
+  check(/2 utterances/.test(v4Share.out), "read the v4 transcript (a gzipped artifact)");
+  const v4Dir = join(DEMO_DIR, "shares", `${SHARE_ID.replace(/0$/, "4")}-demo-v4-meeting`);
+  const v4Audio = join(v4Dir, "audio.mp3");
+  if (check(existsSync(v4Audio), "downloaded the v4 share's audio from its AUDIO_TRANSCODED object")) {
+    check(createHash("sha256").update(readFileSync(v4Audio)).digest("hex") === expected, "v4 share audio matches what storage served");
+  }
+  check(/\[0:00\] Alex: First line/.test(existsSync(join(v4Dir, "transcript.txt")) ? readFileSync(join(v4Dir, "transcript.txt"), "utf8") : ""), "wrote the v4 transcript");
+  check(audioLinkRequests === linkCallsBefore && v4AccessRequests >= 1, "no legacy /audio call for a v4 share");
 
   // 6. upload the archived audio into a stand-in workspace
   console.log("\nStep 4: importing the archived audio into a workspace…");
