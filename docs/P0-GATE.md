@@ -6,7 +6,7 @@ Milestone P0 of [`PRD-PIPELINE.md`](PRD-PIPELINE.md) §9; checklist from
 never recording ids, titles or transcript text. A check not yet run is
 **pending**, with who runs it; a simulated check never stands in for a live one.
 
-**Status: automated checks pass. Live-account: G1 provisional; G1a, G2, G3b, G4, G5, G7 pass; G1c and G6 pass on the archived range (2026-11-15 onward), with the full library pending (owner): it needs O9 answered and the full archive migrated and backfilled. The iCloud storage workflow pilot (D9) passed across PR #15 head `79633e7` (2026-12-14: P2, P3, the initial P6 offload) and merged `main` `01f77db` (2026-12-15: P1, P4–P10); it proves the split-state storage workflow only, not G1, G1c or G6.**
+**Status: automated checks pass. Live-account: G1 provisional; G1a, G2, G3b, G4, G5, G7 pass; G1c and G6 pass on the archived range (2026-11-15 onward), with the full library pending (owner): O9 is answered (2026-12-22), and the full-library backfill has not been run. The iCloud storage workflow pilot (D9) passed across PR #15 head `79633e7` (2026-12-14: P2, P3, the initial P6 offload) and merged `main` `01f77db` (2026-12-15: P1, P4–P10); it proves the split-state storage workflow only, not G1, G1c or G6.**
 
 | # | Check | Class | Status | Evidence |
 |---|---|---|---|---|
@@ -119,10 +119,9 @@ are in [`ICLOUD-ARCHIVE.md`](ICLOUD-ARCHIVE.md#pilot-before-any-migration).
 - **What it proves:** the iCloud **split-state storage workflow** — archive in
   iCloud Drive, ledger, lock and reports in local state — for one bounded day.
   It does **not** settle G1 (still **provisional**), and the **full-library G1c
-  and G6 stay pending**: they wait for **O9** and for the full archive to be
-  migrated and backfilled. **O9** (whether customer audio may live in iCloud
-  Drive) is still an **open owner decision** that must be answered before the
-  main archive is migrated.
+  and G6 stay pending**: they wait for the full-library backfill. **O9**
+  (whether customer audio may live in iCloud Drive) was open during the pilot;
+  the owner answered it on 2026-12-22: acceptable.
 - **History:** a first run on `79633e7` (2026-12-14) found two defects:
   - **P4:** 6 pre-guard legacy files in the archive's `.plaudport/`, written by a
     pull without `PLAUDPORT_STATE_DIR`;
@@ -141,8 +140,8 @@ are in [`ICLOUD-ARCHIVE.md`](ICLOUD-ARCHIVE.md#pilot-before-any-migration).
   - D = **2026-12-11** (8 recordings);
   - the owner **explicitly confirmed that the 8 pilot recordings on D contained
     no customer recordings**, as `CLAUDE.md` requires while O9 is open (no
-    recording details recorded here). **O9 stays open**: it must be answered
-    before any migration of the main archive;
+    recording details recorded here). O9 was open at the time
+    (answered 2026-12-22);
   - PR #15 head `79633e7` for P2, P3 and the initial P6 offload (2026-12-14),
     and merged `main` at `01f77db` for every step from 2026-12-15.
 - **Bounded:** every writing step is limited to D. Compare-only uses
@@ -171,8 +170,21 @@ are in [`ICLOUD-ARCHIVE.md`](ICLOUD-ARCHIVE.md#pilot-before-any-migration).
 | P9 sample retrieved and re-verified | **pass** (owner, 2026-12-15, `01f77db`): `report --verify-audio 3` **3/3 match** — a sample of **3 of the 8**, downloaded on demand and matched to their sha256 (the full 8/8 verification is P3, on `79633e7`) |
 | P10 rebuild into a fresh local ledger | **pass** (owner, 2026-12-15, `01f77db`): with `pilot-state` moved aside, `index rebuild` succeeded without `--claim-archive` (the writer id is kept at the same state path): 8 recording dirs → **8 indexed**, 0 corrupt, 0 orphaned. `report` reproduced all 8 recordings and every artifact count: `audio_ok` 8; `plaud_text_ok` 4, `plaud_text_pending` 4; transcript present 8; note present 8; outline present 6 / pending 2; polish present 4 / pending 4; highlights absent 4 / pending 4 |
 
-Migrating the existing archive to iCloud Drive is a separate owner decision,
-now that this pilot has passed. It waits for O9 to be answered.
+## Main archive in iCloud Drive
+
+O9 was answered on 2026-12-22 (owner: acceptable). A read-only check that day
+found the main archive already copied to `~/Documents/PlaudPort Archive`, with
+its writer claim and local ledger dated 2026-12-17:
+
+- **166** recordings in both the old `data/archive` and the iCloud copy; all
+  **1,326** recording files match by path and size;
+- **166/166** audio files are offloaded (dataless); no ledger, lock, report or
+  gate files are in the synced tree.
+
+This compares names and sizes, not contents. **Pending (owner):** a checksum
+run on the iCloud copy (`report --verify-audio 166`, which downloads the
+audio), then the full-library backfill, G1c and G6. Keep `data/archive` until
+the checksum run passes.
 
 ## Pending by design (class c)
 

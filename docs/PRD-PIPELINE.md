@@ -1,6 +1,6 @@
 # PRD — Plaud as Capture Device, Everything Else Local ("PlaudPort v2")
 
-**Status:** v16, approved · P0 **implemented; live-account gate pending** (`P0-GATE.md`) · **Owner:** Ross Weatherford (rwxford) ·
+**Status:** v17, approved · P0 **implemented; live-account gate pending** (`P0-GATE.md`) · **Owner:** Ross Weatherford (rwxford) ·
 **Priority:** primary. Supersedes `PRD-SHARE-IMPORT.md` as the main line of work;
 share import and the upload path (`UPLOAD-API.md`) become sub-features of this one.
 
@@ -30,6 +30,7 @@ share import and the upload path (`UPLOAD-API.md`) become sub-features of this o
 | v14 | 2026-12-11 | §4: the package fetches `data_link` bodies itself and filters their hosts only when `PLAUD_DATA_LINK_ALLOWED_HOSTS` is set; PlaudPort passes its validated allowlist (NFR2). FR1a/FR1d: a listing that repeats a full page or never ends is an error, never a completed listing; compare-only membership comes from a read-only manifest scan (a recording counts only if a retained revision verifies) and its `--since` uses the MCP's local day | Codex review of PR #12 at `a76bb6a`, findings 1, 3, 6, 7 |
 | v15 | 2026-12-13 | §13 overlap window: the measure is first-seen lag from **ordinary-pull** discoveries only, an upper bound; backfills, resumed ranges and unknown provenance are excluded; Plaud `created_at` is not a sync-lag measure (Plaud 4.0 can set it equal to `start_at`); no recommendation below 20 eligible samples. FR14c: each manifest persists `firstSeenBy` and the lag samples derive from it. Default stays 14 days, calibration pending | Issue #13 (found in the P0 G5 live run, PR #12) |
 | v16 | 2026-12-14 | (Revised after Codex reviews of the split-state PR at `03102c6`, `79633e7`, `415e9c6`, `dbf528c`, `8c0d5eb` and `b0c6605`: inner state-dir destinations (ledger/lock databases and sidecars, `lock`, `archive.json`, `reports/`, `gate/`) must be real files inside the state dir, outside the archive and synced folders, never symlinks, live or dangling; read-only commands also refuse a claimed or maybe-synced legacy archive; busy never changes the claim; atomic machine id; per-archive local lock; gate scratch checks; claim enforced on legacy-layout commands, atomic first claim, unreadable claim refuses; resolved-path checks; one state dir per archive; compare-only `--until`.) D9: the owner keeps the archive in **iCloud Drive** (`~/Documents/PlaudPort Archive`). FR14a: a synced archive root needs `PLAUDPORT_STATE_DIR` — ledger, writer lock, run reports and gate scratch on an unsynced local path; the archive carries recordings, manifests, revisions, discovery coverage and a writer claim; one writer per archive. NFR2 scoped to PlaudPort's own traffic, with the iCloud storage decision recorded in §8; O9 added (policy for customer audio in iCloud) | Owner decision; split-state PR (see `docs/ICLOUD-ARCHIVE.md`) |
+| v17 | 2026-12-22 | O9 answered: the owner confirms customer meeting audio and transcripts may live in the owner's iCloud Drive (D9). §8 and §11 updated. O6 (publishing transcripts) is separate and stays open | Owner decision |
 
 **Review process.** Each revision is reviewed by a model other than the one
 drafting it (Codex), working from the committed document rather than the
@@ -574,7 +575,8 @@ OWASP mapping in `PRD.md` §8 still applies. New in v2:
   owner's to enable. Never in the synced tree: the ledger and lock, retained
   signed URLs (gate scratch), Plaud credentials (`~/.plaud/`), `.env`, and
   the biometric store (FR10c, which already refuses any sync path). iCloud is
-  not a backup (BACKUP.md). Whether customer audio may live there is O9.
+  not a backup (BACKUP.md). Customer audio may live there: O9, answered
+  2026-12-22.
 - **Prompt-injection surface.** Transcripts are untrusted text; the summarizer
   wraps them as data, and the MCP server returns them as data. Nothing in a
   transcript can trigger a publish or a push.
@@ -662,8 +664,9 @@ project; summaries without it are only a cheaper Plaud.
   GitHub repo and/or Notion? Owner to confirm before enabling either publisher
   for customer recordings.
 - **O9.** Does Coder policy permit customer meeting audio and transcripts in
-  the owner's iCloud Drive (D9)? Owner to confirm before the existing archive
-  is migrated there; the pilot uses a small test archive.
+  the owner's iCloud Drive (D9)? **Answered 2026-12-22: yes, acceptable**
+  (confirmed by the owner). It covers storage in iCloud Drive only; publishing
+  transcripts is still O6.
 - **O7.** Is Apple's `SpeechAnalyzer` worth a third local engine? Spike, P1 or
   later. Same question for NVIDIA Nemotron ASR, which the community is already
   trying as a local Plaud replacement.

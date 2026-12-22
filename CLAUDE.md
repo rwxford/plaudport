@@ -97,8 +97,8 @@ sections cited. These are the rules an agent most often breaks by accident:
   decision (D9: iCloud Drive, synced by macOS, not by PlaudPort). With a
   synced archive the ledger, lock, signed URLs and credentials stay out of it
   (`PLAUDPORT_STATE_DIR`, FR14a), and nothing is added to it without the
-  owner's say: no pilots or migrations of customer recordings while O9 is
-  open.
+  owner's say. O9 is answered (2026-12-22: customer recordings may live
+  there); it does not cover publishing (O6).
 - **Archive writes are atomic at the revision level**: immutable revision
   directories, one manifest with `current` + `history` and per-artifact
   hashes, readers validate (FR14b). The SQLite index is derived and
