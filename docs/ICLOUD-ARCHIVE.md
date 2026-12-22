@@ -3,7 +3,7 @@
 Owner decision **D9** (PRD-PIPELINE, 2026-12-13): the archive lives in iCloud
 Drive and macOS keeps it in sync. PlaudPort only reads and writes ordinary
 files there and never talks to iCloud itself. Requirements: FR14a–c and NFR2;
-the privacy trade-off is recorded in PRD §8 and policy question O9.
+the privacy trade-off is recorded in PRD §8 and policy question O9 (answered).
 
 ## Layout
 
@@ -132,14 +132,15 @@ it fetches or writes the URL, the gate refuses:
 - **Apple holds the content:** archived audio and text are stored with Apple
   under the owner's account. Advanced Data Protection makes iCloud Drive
   end-to-end encrypted; turning it on is the owner's call.
-- **Policy:** whether customer meetings may live there is open question O9.
-  Answer it before the existing archive moves.
+- **Policy:** customer meetings may live there (O9, confirmed by the owner
+  2026-12-22). Publishing transcripts elsewhere is a separate question (O6).
 
 ## Pilot (before any migration)
 
 The pilot proves the storage workflow on a separate, small test archive. The
 existing archive at `data/archive` stays where it is. Migrating it is a
-**separate decision after the pilot passes** (and after O9).
+**separate decision after the pilot passes** (and after O9, answered
+2026-12-22).
 
 Pilot paths, set in the shell so `.env` is untouched (shell values override
 `.env`):
@@ -155,7 +156,7 @@ export PLAUDPORT_STATE_DIR="$HOME/Library/Application Support/PlaudPort/pilot-st
 head.
 
 `D` is a small owner-approved date range: one day with a few recordings
-(proposed: **2026-12-11**). **Prerequisite while O9 is open:** the owner
+(proposed: **2026-12-11**). **Prerequisite at the time (O9 was open):** the owner
 confirms that every recording on D may be stored in iCloud Drive (for example,
 no customer meetings), or uses a day holding only synthetic or test
 recordings. Every command below that writes is bounded to D, so nothing from
