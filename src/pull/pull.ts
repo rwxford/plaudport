@@ -30,7 +30,7 @@ import {
 import { Ledger } from "../ledger/db.js";
 import { sweepArchive, type SweepResult } from "../ledger/sweep.js";
 import { stripSecrets } from "../sources/plaudMcp.js";
-import { AuthError, SourceError, type PlaudText, type RecordingDetail, type RecordingSource, type RecordingSummary } from "../sources/types.js";
+import { AuthError, SourceClosedError, SourceError, type PlaudText, type RecordingDetail, type RecordingSource, type RecordingSummary } from "../sources/types.js";
 import { afterComplete, readDiscoveryState, withPending, writeDiscoveryState, type DiscoveryState } from "./discoveryState.js";
 import { DownloadError, downloadToPart } from "./download.js";
 import {
@@ -778,7 +778,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
             note: pend.includes("note"),
           });
         } catch (e) {
-          if (e instanceof AuthError) throw e;
+          if (stopsRun(e)) throw e;
           report.text.errors++;
           bump((e as { errorClass?: string }).errorClass ?? "text_error");
           // Record the attempt (rotation) without counting it as a check
@@ -838,7 +838,9 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<{ exit
       report.note = e.message;
     } else {
       report.outcome = "error";
-      report.note = `pull failed (${(e as { errorClass?: string }).errorClass ?? (e as Error).name})`;
+      report.note =
+        `pull failed (${(e as { errorClass?: string }).errorClass ?? (e as Error).name})` +
+        (e instanceof SourceClosedError ? " — Plaud's MCP process stopped; what was saved is kept, run pull again to continue" : "");
       bump((e as { errorClass?: string }).errorClass ?? "internal");
       if (process.env.PLAUDPORT_DEBUG === "1") console.error(e);
     }
@@ -959,6 +961,14 @@ function discover(
   }
 }
 
+/**
+ * Failures that are about the source, not the recording being fetched: the run
+ * stops, and no recording is charged an attempt or a text error for them.
+ */
+function stopsRun(e: unknown): boolean {
+  return e instanceof AuthError || e instanceof SourceClosedError;
+}
+
 type AudioResult = { ok: true; bytes: number; sha256: string; detail: RecordingDetail | null } | { ok: false; errorClass: string };
 
 /**
@@ -979,7 +989,7 @@ async function fetchAudio(
   try {
     detail = await source.detail(id);
   } catch (e) {
-    if (e instanceof AuthError) throw e;
+    if (stopsRun(e)) throw e;
     return { ok: false, errorClass: (e as { errorClass?: string }).errorClass ?? "detail_error" };
   }
   let refreshed = false;
@@ -991,7 +1001,7 @@ async function fetchAudio(
       detail = await source.detail(id);
       return true;
     } catch (e) {
-      if (e instanceof AuthError) throw e;
+      if (stopsRun(e)) throw e;
       return false;
     }
   };

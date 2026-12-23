@@ -6,6 +6,7 @@ import { z } from "zod";
 import { hostnameOf } from "../hostname.js";
 import {
   AuthError,
+  SourceClosedError,
   SourceError,
   type PlaudText,
   type RecordingDetail,
@@ -239,7 +240,7 @@ export interface PlaudMcpOptions {
   requestTimeoutMs?: number;
 }
 
-export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<RecordingSource & { callTool(name: string, args: Record<string, unknown>, timeoutMs?: number): Promise<string> }> {
+export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<RecordingSource & { callTool(name: string, args: Record<string, unknown>, timeoutMs?: number): Promise<string>; pid(): number | null }> {
   const transport = new StdioClientTransport({
     command: opts.command,
     args: opts.args,
@@ -248,6 +249,10 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
   });
   transport.stderr?.on("data", () => {});
   const client = new Client({ name: "plaudport", version: "p0" });
+  let closed = false;
+  client.onclose = () => {
+    closed = true;
+  };
   try {
     await client.connect(transport);
   } catch (e) {
@@ -263,6 +268,8 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
 
   async function callTool(name: string, args: Record<string, unknown>, timeoutMs = timeout): Promise<string> {
     for (let attempt = 0; ; attempt++) {
+      // One process per run (P0-PLAN §5): once it exits, retrying cannot help.
+      if (closed) throw new SourceClosedError();
       const wait = last + spacing - Date.now();
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
       last = Date.now();
@@ -271,6 +278,7 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
       try {
         res = await client.callTool({ name, arguments: args }, undefined, { timeout: timeoutMs });
       } catch (e) {
+        if (closed) throw new SourceClosedError();
         if (attempt < maxRetries) {
           stats.retries++;
           await new Promise((r) => setTimeout(r, base * 2 ** attempt));
@@ -372,6 +380,8 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
   return {
     name: "plaud-mcp",
     callTool,
+    /** The MCP child's process id (tests kill it to prove the run stops). */
+    pid: () => transport.pid,
     async list(window, page) {
       const text = await callTool("list_files", {
         page: page.page,
@@ -397,7 +407,8 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
     async text(id, want): Promise<PlaudText> {
       // Each block and the note is fetched on its own: one failing (e.g. a
       // note whose linked content will not load) must not discard the others
-      // (private re-review of 26b65cb, finding 2). Auth failures still abort.
+      // (private re-review of 26b65cb, finding 2). Auth failures and a dead
+      // process still abort.
       const errorClassOf = (e: unknown) => (e as { errorClass?: string }).errorClass ?? "text_error";
       const blockedHosts: string[] = [];
       const noteHost = (e: unknown) => {
@@ -410,7 +421,7 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
         try {
           transcript.push(await block(id, b));
         } catch (e) {
-          if (e instanceof AuthError) throw e;
+          if (e instanceof AuthError || e instanceof SourceClosedError) throw e;
           noteHost(e);
           transcript.push({ block: b, items: [], status: "error", errorClass: errorClassOf(e) });
         }
@@ -420,7 +431,7 @@ export async function createPlaudMcpSource(opts: PlaudMcpOptions): Promise<Recor
       try {
         noteText = await callTool("get_note", { file_id: id });
       } catch (e) {
-        if (e instanceof AuthError) throw e;
+        if (e instanceof AuthError || e instanceof SourceClosedError) throw e;
         noteHost(e);
         return { transcript, note: null, noteError: errorClassOf(e), blockedHosts };
       }
