@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { FakePlaud, fakeRecording, fullArtifacts } from "../testing/fakePlaud.js";
 import { childEnv, classifyToolError, normalizeTimestamp, stripSecrets, unwrapUntrusted } from "./plaudMcp.js";
-import { AuthError } from "./types.js";
+import { AuthError, SourceClosedError } from "./types.js";
 
 // P0-PLAN T5 (FR2, F8) — against the fake MCP server (T6).
 
@@ -204,3 +204,18 @@ for (const body of [
     }
   });
 }
+
+test("a killed MCP process is reported as closed at once: no retries, and text() does not swallow it", async () => {
+  const fake = new FakePlaud({ recordings: [fakeRecording(1, "2026-11-04T09:00:00")] });
+  const src = await fake.open();
+  const pid = src.pid();
+  assert.ok(pid);
+  process.kill(pid, "SIGKILL");
+  const isClosed = (e: unknown) => e instanceof SourceClosedError && e.errorClass === "mcp_closed";
+  await assert.rejects(() => src.detail("of_fake000001"), isClosed);
+  const { requests } = src.stats();
+  await assert.rejects(() => src.text("of_fake000001"), isClosed);
+  await assert.rejects(() => src.list({ from: "2026-11-01", to: "2026-11-05" }, { page: 1, pageSize: 100 }), isClosed);
+  assert.equal(src.stats().requests, requests, "a closed source is not called again");
+  await src.close();
+});

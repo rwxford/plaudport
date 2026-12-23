@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parsePipelineSettings, type PipelineConfig } from "../config.js";
@@ -981,3 +981,117 @@ for (const [label, knob, size] of [
     assert.equal(JSON.parse(readFileSync(join(m.dir, m.rev.rev, "plaud", "transcript.json"), "utf8")).length, size);
   });
 }
+
+// --- P0 gap assessment: one bad entry, or a dead source, must not mislead a run ---
+
+/** An archive with one healthy recording plus a folder holding only a rev-0001 with this meta.json. */
+async function withDamagedInit(meta: (healthyDir: string) => string) {
+  const [a, b] = [fakeRecording(1, "2026-11-03T09:00:00"), fakeRecording(2, "2026-11-04T09:00:00")];
+  const h = harness({ recordings: [a] });
+  await h.pull({ since: "2026-11-01" });
+  const dir = absDir(h.root, "2026/11/of_fake000099");
+  mkdirSync(join(dir, "rev-0001"), { recursive: true });
+  const metaPath = join(dir, "rev-0001", "meta.json");
+  const text = meta(h.manifest(a.id).dir);
+  writeFileSync(metaPath, text);
+  h.fake.set({ recordings: [a, b, fakeRecording(99, "2026-11-04T10:00:00")] });
+  return { h, b, dir, metaPath, text };
+}
+
+for (const [label, meta] of [
+  ["truncated JSON", () => '{"schema":2,'],
+  ["valid JSON of the wrong shape", () => '{"schema":2,"id":"of_fake000099","observed":{}}'],
+] as const) {
+  test(`FR14b/R3-2: an interrupted init whose meta.json is damaged (${label}) is set aside untouched; pull and rebuild carry on`, async () => {
+    const { h, b, dir, metaPath, text } = await withDamagedInit(meta);
+    const res = await h.pull({}, new Date(T.getTime() + 3600_000));
+    assert.equal(res.exitCode, EXIT.ok);
+    assert.equal(res.report.sweep.orphaned, 1);
+    assert.equal(h.row(b.id).row?.audio_state, "audio_ok", "the other new recording was archived");
+    assert.equal(h.row("of_fake000099").row, undefined, "not indexed, although Plaud lists it");
+    assert.deepEqual(readdirSync(dir), ["rev-0001"], "no manifest invented, no audio added");
+    assert.equal(readFileSync(metaPath, "utf8"), text);
+    const lock = ArchiveLock.tryAcquire(h.root)!;
+    const l = new Ledger(ledgerPath(h.root));
+    const rb = rebuildIndex(h.root, l, lock, new Date(T.getTime() + 7200_000));
+    l.close();
+    lock.release();
+    assert.equal(rb.orphaned.length, 1);
+  });
+}
+
+test("a dangling symlink among the archive's folders does not stop a pull", async () => {
+  const h = harness({ recordings: [fakeRecording(1, "2026-11-03T09:00:00")] });
+  await h.pull({ since: "2026-11-01" });
+  for (const p of ["2025", "2026/10", "2026/11/of_gone"]) symlinkSync(join(h.root, "no-such-target"), join(h.root, p));
+  const res = await h.pull({}, new Date(T.getTime() + 3600_000));
+  assert.equal(res.exitCode, EXIT.ok);
+  assert.equal(res.report.sweep.scanned, 1);
+});
+
+test("FR14b: a symlinked .part fails that recording alone; its target and the other recordings are unaffected", async () => {
+  const [a, b] = [fakeRecording(1, "2026-11-03T09:00:00", { audioFailures: 1 }), fakeRecording(2, "2026-11-04T09:00:00")];
+  const h = harness({ recordings: [a] });
+  await h.pull({ since: "2026-11-01" });
+  assert.equal(h.row(a.id).row?.audio_state, "audio_failed");
+  const victim = join(tempRoot("outside"), "victim");
+  writeFileSync(victim, "KEEP");
+  const part = join(h.manifest(a.id).dir, "audio.mp3.part");
+  rmSync(part, { force: true });
+  symlinkSync(victim, part);
+  h.fake.set({ recordings: [{ ...a, audioFailures: 0 }, b] });
+  const res = await h.pull({}, new Date(T.getTime() + DAY));
+  assert.equal(res.exitCode, EXIT.ok);
+  assert.deepEqual(res.report.errors, { part_symlink: 1 });
+  assert.equal(readFileSync(victim, "utf8"), "KEEP");
+  assert.equal(h.row(b.id).row?.audio_state, "audio_ok");
+});
+
+test("FR1c: when Plaud's MCP process dies, the run stops with an error and charges no recording; the next pull finishes", async () => {
+  for (const phase of ["detail", "text"] as const) {
+    const recs = [1, 2, 3, 4].map((n) => fakeRecording(n, `2026-11-0${n}T09:00:00`));
+    const h = harness({ recordings: recs });
+    let calls = 0;
+    const res = await runPull(
+      { since: "2026-10-30" },
+      {
+        cfg: h.cfg,
+        openSource: async () => {
+          const s = await h.fake.open();
+          // The real child exits just before the 2nd call of this phase.
+          const dieAtSecond = async () => {
+            if (++calls === 2) await s.close();
+          };
+          return {
+            ...s,
+            detail: async (id: string) => {
+              if (phase === "detail") await dieAtSecond();
+              return s.detail(id);
+            },
+            text: async (id: string, want?: Parameters<typeof s.text>[1]) => {
+              if (phase === "text") await dieAtSecond();
+              return s.text(id, want);
+            },
+          };
+        },
+        isAllowedHost: (x) => x.startsWith("127.0.0.1"),
+        now: () => T,
+        rand: () => 0.5,
+        log: (l) => h.lines.push(l),
+      },
+    );
+    assert.equal(res.exitCode, EXIT.error, phase);
+    assert.equal(calls, 2, `${phase}: stopped at once`);
+    assert.deepEqual(res.report.errors, { mcp_closed: 1 });
+    assert.equal(res.report.audio.failed, 0);
+    assert.equal(res.report.text.errors, 0);
+    assert.match(res.report.note ?? "", /run pull again/);
+    for (const r of recs) assert.equal(h.row(r.id).row?.audio_attempts, 0, `${phase}: no attempt charged`);
+    const next = await h.pull({}, new Date(T.getTime() + 60_000));
+    assert.equal(next.exitCode, EXIT.ok);
+    for (const r of recs) {
+      assert.equal(h.row(r.id).row?.audio_state, "audio_ok");
+      assert.equal(h.row(r.id).row?.text_bundle_state, "plaud_text_ok");
+    }
+  }
+});

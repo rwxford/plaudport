@@ -253,15 +253,21 @@ export function completeInterruptedInit(
   if (readdirSync(recDir).some((name) => !INIT_DEBRIS.has(name))) return { kind: "orphaned" };
   const metaPath = join(recDir, revName(1), META);
   if (existsSync(metaPath)) {
-    const raw = readFileSync(metaPath);
-    const meta = JSON.parse(raw.toString("utf8")) as MetaDoc;
-    // Hash every file that rev-0001 holds (P0: just meta.json).
-    const entry: RevEntry = {
-      rev: revName(1),
-      writtenAt: meta.writtenAt,
-      artifacts: listRevisionFiles(join(recDir, revName(1))),
-    };
-    const m = manifestFromMeta(meta, entry);
+    let m: Manifest;
+    try {
+      const meta = JSON.parse(readFileSync(metaPath, "utf8")) as MetaDoc;
+      // Hash every file that rev-0001 holds (P0: just meta.json).
+      const entry: RevEntry = {
+        rev: revName(1),
+        writtenAt: meta.writtenAt,
+        artifacts: listRevisionFiles(join(recDir, revName(1))),
+      };
+      m = parseManifest(serializeManifest(manifestFromMeta(meta, entry)));
+    } catch {
+      // Damaged or unreadable meta.json: this folder alone is set aside,
+      // untouched; it must not stop the sweep for every other recording.
+      return { kind: "orphaned" };
+    }
     commitManifest(recDir, m);
     return { kind: "completed", manifest: m };
   }
@@ -378,6 +384,11 @@ export function cleanupRecording(recDir: string, m: Manifest, now: Date): string
 
 // --- enumeration -------------------------------------------------------------
 
+/** False for a dangling symlink too, which plain `statSync` would throw on. */
+function isDir(p: string): boolean {
+  return statSync(p, { throwIfNoEntry: false })?.isDirectory() ?? false;
+}
+
 /** Every `<YYYY>/<MM>/<id>` directory under the root, as relative paths. */
 export function listRecordingDirs(root: string): string[] {
   const out: string[] = [];
@@ -385,13 +396,13 @@ export function listRecordingDirs(root: string): string[] {
   for (const y of readdirSync(root)) {
     if (y === STATE_DIR || !/^\d{4}$/.test(y)) continue;
     const yd = join(root, y);
-    if (!statSync(yd).isDirectory()) continue;
+    if (!isDir(yd)) continue;
     for (const mo of readdirSync(yd)) {
       if (!/^\d{2}$/.test(mo)) continue;
       const md = join(yd, mo);
-      if (!statSync(md).isDirectory()) continue;
+      if (!isDir(md)) continue;
       for (const id of readdirSync(md)) {
-        if (statSync(join(md, id)).isDirectory()) out.push(`${y}/${mo}/${id}`);
+        if (isDir(join(md, id))) out.push(`${y}/${mo}/${id}`);
       }
     }
   }

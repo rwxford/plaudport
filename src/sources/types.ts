@@ -84,4 +84,15 @@ export class SourceError extends Error {
   }
 }
 
+/**
+ * The source itself is gone (its process exited): no later call in this run can
+ * succeed. Unlike other `SourceError`s this says nothing about the recording
+ * being fetched, so callers must stop the run instead of recording a failure.
+ */
+export class SourceClosedError extends SourceError {
+  constructor() {
+    super("the Plaud MCP process stopped", "mcp_closed");
+  }
+}
+
 export class NotImplemented extends Error {}

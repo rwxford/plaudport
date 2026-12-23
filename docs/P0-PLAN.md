@@ -574,6 +574,9 @@ consequences are in `PRD-PIPELINE.md` v10.
 | I11 | Dependency versions. | `@modelcontextprotocol/sdk` **1.32.2** (≤ 1.31 carries published advisories); `better-sqlite3` **12.11.1** (13.x needs Node 22; the repo supports 20). Both exact-pinned. The pre-existing `zod` 3.x advisory is unchanged here. | P0-D7 |
 | I12 | A recording's directory must not move if Plaud later edits `start_at`. | The dir is fixed at first sight; discovery finds it through the ledger, not by recomputing. | §6 |
 | I13 | Some platforms reject `fsync` on a directory fd. | Treated as a best-effort no-op there (the strongest guarantee available); the spy test still checks every directory sync is issued. | §6 |
+| I14 | If the MCP child died mid-run, every later call was retried on a dead process (about 31 s each at the default backoff), each remaining recording was charged a failed attempt, and the run still exited 0. | A closed source is its own error (`mcp_closed`), never retried: the run stops with exit 1, no recording is charged, and the next `pull` continues (FR1c; "one process per run", §5). | §4, §5 unchanged; now met |
+| I15 | The download opened `audio.mp3.part` through a symlink, so audio could overwrite a file outside the archive. | A link is refused (`part_symlink`, that recording only); a leftover regular file is removed; the open is `O_NOFOLLOW`. | §6 |
+| I16 | One interrupted init with a damaged `meta.json`, or one dangling symlink among the recording folders, stopped every pull and `index rebuild`. | The damaged folder is reported as orphaned and left untouched, like any folder without a manifest (§6, R3-2); a dangling link is skipped. | §6, §7 step 0b |
 
 ### Review response (implementation, `df9e081` → `fc957b8`)
 
